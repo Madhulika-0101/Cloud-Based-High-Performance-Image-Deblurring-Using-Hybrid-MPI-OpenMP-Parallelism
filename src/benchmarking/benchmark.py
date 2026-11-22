@@ -60,35 +60,40 @@ class BenchmarkConfig:
     num_procs: int      # MPI ranks
     num_threads: int    # OpenMP threads per rank
     image_limit: int    # number of images to process
+    device: str = "cpu" # cpu | cuda
     label: str = ""     # human-readable label (auto-filled)
 
     def __post_init__(self):
         if not self.label:
-            self.label = f"{self.mode}_P{self.num_procs}_T{self.num_threads}_N{self.image_limit}"
+            dev_tag = f"_{self.device.upper()}" if self.device != "cpu" else ""
+            self.label = f"{self.mode}_P{self.num_procs}_T{self.num_threads}_N{self.image_limit}{dev_tag}"
 
 
-def build_config_matrix(image_limits: List[int]) -> List[BenchmarkConfig]:
+def build_config_matrix(image_limits: List[int], include_gpu: bool = True) -> List[BenchmarkConfig]:
     """
-    Returns the full Cartesian product of configurations described in
-    configs/benchmark.yaml.  We hardcode it here to avoid the YAML
-    dependency inside the orchestrator.
+    Returns the Cartesian product of configurations described in
+    configs/benchmark.yaml, plus an optional GPU baseline.
     """
     configs: List[BenchmarkConfig] = []
     for n in image_limits:
-        # 1. Sequential baseline — single process, single thread
-        configs.append(BenchmarkConfig("sequential", 1, 1, n))
+        # 1. Sequential baseline — single process, single thread (CPU)
+        configs.append(BenchmarkConfig("sequential", 1, 1, n, device="cpu"))
 
-        # 2. OpenMP-only — single process, vary threads (2, 4, 6)
-        for t in [2, 4, 6]:
-            configs.append(BenchmarkConfig("openmp", 1, t, n))
+        # 2. OpenMP-only — single process, vary threads (2, 4)
+        for t in [2, 4]:
+            configs.append(BenchmarkConfig("openmp", 1, t, n, device="cpu"))
 
         # 3. MPI-only — vary ranks (2, 4), single thread
         for p in [2, 4]:
-            configs.append(BenchmarkConfig("mpi", p, 1, n))
+            configs.append(BenchmarkConfig("mpi", p, 1, n, device="cpu"))
 
         # 4. Hybrid — vary ranks × threads (2×2, 2×4, 4×2)
         for p, t in [(2, 2), (2, 4), (4, 2)]:
-            configs.append(BenchmarkConfig("hybrid", p, t, n))
+            configs.append(BenchmarkConfig("hybrid", p, t, n, device="cpu"))
+
+        # 5. GPU Acceleration (CUDA)
+        if include_gpu:
+            configs.append(BenchmarkConfig("sequential", 1, 1, n, device="cuda", label=f"gpu_cuda_P1_T1_N{n}"))
 
     return configs
 
@@ -110,6 +115,7 @@ def build_command(cfg: BenchmarkConfig, checkpoint: str, dataset: str) -> List[s
         "--limit", str(cfg.image_limit),
         "--checkpoint", checkpoint,
         "--dataset", dataset,
+        "--device", cfg.device,
         "--output_dir", str(RESULTS_DIR),
         # Don't save images during benchmarking — reduces I/O noise
     ]
@@ -154,30 +160,31 @@ def run_once(cmd: List[str], cwd: Path, env: dict) -> Tuple[float, bool, str]:
         return 0.0, False, str(exc)
 
 
-def run_configuration(cfg: BenchmarkConfig, checkpoint: str, dataset: str) -> Dict:
+def run_configuration(cfg: BenchmarkConfig, checkpoint: str, dataset: str,
+                      warmup_runs: int = 1, timed_runs: int = 2) -> Dict:
     """
-    Run one BenchmarkConfig WARMUP_RUNS + TIMED_RUNS times, discard warmups,
+    Run one BenchmarkConfig warmup_runs + timed_runs times, discard warmups,
     and return a dict with timing statistics.
     """
     cmd = build_command(cfg, checkpoint, dataset)
     env = {**os.environ, "PYTHONPATH": str(PROJECT_ROOT)}
 
     log.info("=" * 70)
-    log.info("CONFIG: %s", cfg.label)
+    log.info("CONFIG: %s (Device: %s)", cfg.label, cfg.device.upper())
     log.info("CMD   : %s", " ".join(cmd))
     log.info("=" * 70)
 
     # --- Warmup runs (discarded) ---
-    for w in range(WARMUP_RUNS):
-        log.info("  Warmup %d/%d …", w + 1, WARMUP_RUNS)
+    for w in range(warmup_runs):
+        log.info("  Warmup %d/%d …", w + 1, warmup_runs)
         t, ok, err = run_once(cmd, PROJECT_ROOT, env)
         log.info("  Warmup done in %.2f s (ok=%s)", t, ok)
 
     # --- Timed runs ---
     timed_times: List[float] = []
     all_ok = True
-    for r in range(TIMED_RUNS):
-        log.info("  Timed run %d/%d …", r + 1, TIMED_RUNS)
+    for r in range(timed_runs):
+        log.info("  Timed run %d/%d …", r + 1, timed_runs)
         t, ok, err = run_once(cmd, PROJECT_ROOT, env)
         log.info("  Timed run done in %.2f s (ok=%s)", t, ok)
         if ok:
@@ -221,7 +228,7 @@ def run_configuration(cfg: BenchmarkConfig, checkpoint: str, dataset: str) -> Di
 # CSV writer
 # ---------------------------------------------------------------------------
 FIELDNAMES = [
-    "label", "mode", "num_procs", "num_threads", "image_limit",
+    "label", "mode", "device", "num_procs", "num_threads", "image_limit",
     "mean_wall_s", "median_wall_s", "min_wall_s", "max_wall_s",
     "stdev_wall_s", "throughput_img_per_s", "status",
 ]
@@ -243,14 +250,14 @@ def append_result(result: Dict, csv_path: Path):
 def compute_derived_metrics(results: List[Dict]) -> List[Dict]:
     """
     For each result, compute:
-      - speedup  = T_sequential(same N) / T_median
+      - speedup  = T_sequential_CPU(same N) / T_median
       - efficiency = speedup / (num_procs * num_threads)
     Returns enriched copies (originals unmodified).
     """
-    # Build a lookup: image_limit → sequential median time
+    # Build a lookup: image_limit → sequential median time (on CPU)
     seq_time: Dict[int, float] = {}
     for r in results:
-        if r["mode"] == "sequential" and r["median_wall_s"] > 0:
+        if r["mode"] == "sequential" and r.get("device", "cpu") == "cpu" and r["median_wall_s"] > 0:
             seq_time[r["image_limit"]] = r["median_wall_s"]
 
     enriched = []
@@ -312,8 +319,8 @@ def generate_plots(results: List[Dict], plots_dir: Path):
     fig, ax = plt.subplots(figsize=(14, 6))
     labels = [r["label"] for r in ok]
     times = [r["median_wall_s"] for r in ok]
-    colors = {"sequential": "#2196F3", "openmp": "#4CAF50", "mpi": "#FF9800", "hybrid": "#9C27B0"}
-    bar_colors = [colors.get(r["mode"], "#607D8B") for r in ok]
+    colors = {"sequential": "#2196F3", "openmp": "#4CAF50", "mpi": "#FF9800", "hybrid": "#9C27B0", "cuda": "#E91E63", "gpu": "#E91E63"}
+    bar_colors = ["#E91E63" if r.get("device") == "cuda" else colors.get(r["mode"], "#607D8B") for r in ok]
     bars = ax.bar(range(len(labels)), times, color=bar_colors, edgecolor="black", linewidth=0.5)
     ax.set_xticks(range(len(labels)))
     ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=7)
@@ -322,7 +329,13 @@ def generate_plots(results: List[Dict], plots_dir: Path):
     ax.grid(axis="y", alpha=0.4)
     # Legend
     from matplotlib.patches import Patch
-    legend_elements = [Patch(facecolor=v, label=k) for k, v in colors.items()]
+    legend_elements = [
+        Patch(facecolor="#2196F3", label="sequential (CPU)"),
+        Patch(facecolor="#4CAF50", label="openmp (CPU)"),
+        Patch(facecolor="#FF9800", label="mpi (CPU)"),
+        Patch(facecolor="#9C27B0", label="hybrid (CPU)"),
+        Patch(facecolor="#E91E63", label="gpu (CUDA)"),
+    ]
     ax.legend(handles=legend_elements, loc="upper right")
     plt.tight_layout()
     out = plots_dir / "execution_time_vs_config.png"
@@ -330,25 +343,28 @@ def generate_plots(results: List[Dict], plots_dir: Path):
     plt.close(fig)
     log.info("Plot saved: %s", out)
 
-    # --- 2. Speedup vs number of processes (line chart per N) ---
+    # --- 2. Speedup vs number of CPU workers (line chart per N) ---
     image_limits = sorted(set(r["image_limit"] for r in ok))
     fig, ax = plt.subplots(figsize=(10, 6))
     for n in image_limits:
-        subset = [r for r in ok if r["image_limit"] == n and r["speedup"] is not None]
+        # Focus on CPU configurations for Amdahl's law scaling
+        subset = [r for r in ok if r["image_limit"] == n and r["speedup"] is not None and r.get("device", "cpu") == "cpu"]
         if not subset:
             continue
         # x = total parallelism (procs * threads), y = speedup
         points = sorted(set((r["num_procs"] * r["num_threads"], r["speedup"]) for r in subset))
         if points:
             xs, ys = zip(*points)
-            ax.plot(xs, ys, marker="o", label=f"N={n}")
+            ax.plot(xs, ys, marker="o", label=f"N={n} (CPU)")
     # Ideal speedup reference line
-    max_par = max((r["num_procs"] * r["num_threads"]) for r in ok)
-    ideal_x = list(range(1, max_par + 2))
-    ax.plot(ideal_x, ideal_x, "k--", linewidth=1, label="Ideal (linear)")
-    ax.set_xlabel("Total Parallelism (Procs × Threads)")
-    ax.set_ylabel("Speedup over Sequential")
-    ax.set_title("Strong Scaling: Speedup vs Parallelism")
+    cpu_results = [r for r in ok if r.get("device", "cpu") == "cpu"]
+    if cpu_results:
+        max_par = max((r["num_procs"] * r["num_threads"]) for r in cpu_results)
+        ideal_x = list(range(1, max_par + 2))
+        ax.plot(ideal_x, ideal_x, "k--", linewidth=1, label="Ideal (linear)")
+    ax.set_xlabel("Total CPU Parallelism (Procs × Threads)")
+    ax.set_ylabel("Speedup over Sequential CPU")
+    ax.set_title("Strong Scaling: CPU Speedup vs Parallelism")
     ax.legend()
     ax.grid(alpha=0.4)
     plt.tight_layout()
@@ -357,18 +373,18 @@ def generate_plots(results: List[Dict], plots_dir: Path):
     plt.close(fig)
     log.info("Plot saved: %s", out)
 
-    # --- 3. Parallel efficiency ---
+    # --- 3. Parallel efficiency (CPU) ---
     fig, ax = plt.subplots(figsize=(10, 6))
     for n in image_limits:
-        subset = [r for r in ok if r["image_limit"] == n and r.get("parallel_efficiency") is not None]
+        subset = [r for r in ok if r["image_limit"] == n and r.get("parallel_efficiency") is not None and r.get("device", "cpu") == "cpu"]
         if not subset:
             continue
         points = sorted(set((r["num_procs"] * r["num_threads"], r["parallel_efficiency"]) for r in subset))
         if points:
             xs, ys = zip(*points)
-            ax.plot(xs, ys, marker="s", label=f"N={n}")
+            ax.plot(xs, ys, marker="s", label=f"N={n} (CPU)")
     ax.axhline(1.0, color="k", linestyle="--", linewidth=1, label="Ideal (100%)")
-    ax.set_xlabel("Total Parallelism")
+    ax.set_xlabel("Total CPU Parallelism")
     ax.set_ylabel("Parallel Efficiency (Speedup / Parallelism)")
     ax.set_title("Parallel Efficiency")
     ax.set_ylim(0, 1.5)
@@ -460,6 +476,18 @@ def main():
         help="Which modes to benchmark.",
     )
     parser.add_argument(
+        "--warmup-runs", type=int, default=1,
+        help="Number of discarded warmup runs per configuration (default: 1).",
+    )
+    parser.add_argument(
+        "--timed-runs", type=int, default=2,
+        help="Number of timed runs to measure median wall time (default: 2).",
+    )
+    parser.add_argument(
+        "--no-gpu", dest="include_gpu", action="store_false", default=True,
+        help="Exclude GPU (CUDA) configuration from the benchmark matrix.",
+    )
+    parser.add_argument(
         "--output-dir", default=str(RESULTS_DIR),
         help="Directory to write results CSVs and plots.",
     )
@@ -478,18 +506,19 @@ def main():
     scalability_path = out_dir / "scalability_results.csv"
 
     # --- Build config matrix ---
-    all_configs = build_config_matrix(args.image_limits)
-    # Filter by requested modes
+    all_configs = build_config_matrix(args.image_limits, include_gpu=args.include_gpu)
+    # Filter by requested modes (GPU configs have mode='sequential' with device='cuda')
     configs = [c for c in all_configs if c.mode in args.modes]
 
     log.info("Benchmark suite starting.")
     log.info("  Configurations : %d", len(configs))
     log.info("  Image limits   : %s", args.image_limits)
     log.info("  Modes          : %s", args.modes)
+    log.info("  Include GPU    : %s", args.include_gpu)
     log.info("  Checkpoint     : %s", args.checkpoint)
     log.info("  Dataset        : %s", args.dataset)
     log.info("  Results dir    : %s", out_dir)
-    log.info("  Warmup / Timed : %d / %d runs each", WARMUP_RUNS, TIMED_RUNS)
+    log.info("  Warmup / Timed : %d / %d runs each", args.warmup_runs, args.timed_runs)
     log.info("")
 
     # --- Run all configurations ---
@@ -497,7 +526,8 @@ def main():
     total = len(configs)
     for idx, cfg in enumerate(configs, 1):
         log.info("[%d/%d] Running: %s", idx, total, cfg.label)
-        result = run_configuration(cfg, args.checkpoint, args.dataset)
+        result = run_configuration(cfg, args.checkpoint, args.dataset,
+                                   warmup_runs=args.warmup_runs, timed_runs=args.timed_runs)
         all_results.append(result)
         append_result(result, csv_path)
         log.info(
@@ -514,11 +544,12 @@ def main():
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "image_limits": args.image_limits,
         "modes": args.modes,
+        "include_gpu": args.include_gpu,
         "total_configs": total,
         "successful": sum(1 for r in all_results if r["status"] in ("OK", "PARTIAL")),
         "failed": sum(1 for r in all_results if r["status"] == "FAILED"),
-        "warmup_runs": WARMUP_RUNS,
-        "timed_runs": TIMED_RUNS,
+        "warmup_runs": args.warmup_runs,
+        "timed_runs": args.timed_runs,
         "checkpoint": args.checkpoint,
         "dataset": args.dataset,
     }
