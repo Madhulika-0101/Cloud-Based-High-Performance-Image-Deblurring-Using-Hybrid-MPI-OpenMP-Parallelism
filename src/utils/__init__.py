@@ -1,6 +1,6 @@
 """Utility modules: config loading and logging."""
 
-from .config import load_config, BenchmarkConfig
-from .logging import get_logger, setup_logging
+from .config import load_yaml, merge_configs
+from .logging import setup_logger
 
-__all__ = ["load_config", "BenchmarkConfig", "get_logger", "setup_logging"]
+__all__ = ["load_yaml", "merge_configs", "setup_logger"]
