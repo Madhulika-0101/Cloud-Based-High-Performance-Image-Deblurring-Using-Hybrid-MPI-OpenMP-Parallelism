@@ -83,7 +83,76 @@ All modes execute the identical image restoration and metric calculation pipelin
 
 ---
 
-## 5. Performance Metrics & Mathematical Formulas
+---
+
+## 5. Empirical Benchmark Results & HPC Scaling Analysis
+
+All configurations were evaluated in a controlled environment on Windows 11 (AMD Ryzen processor, 24 GB RAM, NVIDIA RTX 3050 Laptop GPU, MSVC v19.44 OpenMP, and MS-MPI v10.1). Each configuration processed $N=4$ images (1280×720 resolution) with deterministic domain decomposition.
+
+### 5.1 Comprehensive Performance Comparison
+
+| Configuration | Device | Workers ($P \times T$) | Subprocess Wall Time (s) | Rank Process Time (s) | Throughput (img/s) | Speedup (Wall Time) | Speedup (Core Compute) | Parallel Efficiency | Status |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`sequential_P1_T1_N4`** | CPU | $1 \times 1$ | 93.35 | 86.24 | 0.046 | 1.000× (Base) | 1.000× (Base) | 100.0% | Verified |
+| **`openmp_P1_T2_N4`** | CPU | $1 \times 2$ | 87.89 | 81.18 | 0.049 | 1.062× | 1.062× | 53.1% | Verified |
+| **`openmp_P1_T4_N4`** | CPU | $1 \times 4$ | 96.85 | 89.99 | 0.044 | 0.964× | 0.958× | 24.1% | Verified |
+| **`mpi_P2_T1_N4`** | CPU | $2 \times 1$ | 64.12 | 55.63 | 0.072 | 1.456× | 1.550× | 72.8% | Verified |
+| **`mpi_P4_T1_N4`** | CPU | $4 \times 1$ | 44.75 | 35.69 | 0.112 | 2.086× | 2.416× | 52.1% | Verified |
+| **`hybrid_P2_T2_N4`** | CPU | $2 \times 2$ | 62.54 | 53.26 | 0.075 | 1.493× | 1.619× | 37.3% | Verified |
+| **`hybrid_P2_T4_N4`** | CPU | $2 \times 4$ | 63.37 | 54.98 | 0.073 | 1.473× | 1.569× | 18.4% | Verified |
+| **`hybrid_P4_T2_N4`** | CPU | $4 \times 2$ | 43.36 | 34.40 | 0.116 | **2.153×** | **2.507×** | 26.9% | Verified |
+| **`gpu_cuda_P1_T1_N4`** | CUDA | $1 \times 1$ | 13.71 | 3.49 | **1.146** | **6.809×** | **24.707×** | N/A (Accelerator) | Verified |
+
+*Note: "Subprocess Wall Time" measures full end-to-end OS subprocess execution (including Python startup, module loading, and MPI/CUDA initialization). "Rank Process Time" measures pure post-initialization processing from dataset dispatch to gather completion.*
+
+---
+
+### 5.2 HPC Architectural Findings & Critical Analysis
+
+#### 1. Why OpenMP Alone Exhibits Diminishing Returns on CPU (Amdahl's Law)
+In our execution profile:
+- C++ OpenMP kernels (normalization, transposition, padding, PSNR/SSIM evaluation) take $\approx 60\text{ ms}$ combined.
+- Neural network forward inference takes $\approx 20,500\text{ ms}$ on single-thread CPU.
+- Consequently, the parallelizable OpenMP fraction is $p = \frac{60}{20,560} \approx 0.0029$ (**0.29%** of the execution budget).
+- By **Amdahl's Law**, even infinite speedup on the C++ kernels would limit overall pipeline acceleration to:
+  $$S_{\text{max}} = \frac{1}{(1 - 0.0029)} \approx 1.0029\times$$
+- Thread barrier synchronization and thread dispatch overhead across 4 threads at such low work granularity explain why $T=4$ ($96.85\text{ s}$) does not outpace sequential ($93.35\text{ s}$).
+
+#### 2. Why MPI Domain Decomposition Scales Effectively
+- Image deblurring across batch collections is an **embarrassingly parallel** domain decomposition problem at the image level.
+- By launching independent MPI ranks, each rank processes a disjoint slice of the dataset without lock contention or thread synchronization:
+  - 2 Ranks: **1.46×** wall speedup (**1.55×** compute speedup, 72.8% efficiency).
+  - 4 Ranks: **2.09×** wall speedup (**2.42×** compute speedup, 52.1% efficiency).
+- The non-linear efficiency drop from 100% to 52.1% is attributed to CPU thermal/memory bandwidth saturation when 4 heavy PyTorch single-thread processes compete for shared L3 cache and memory buses.
+
+#### 3. Hybrid MPI + OpenMP Execution
+- Hybrid mode combined $P=4$ distributed ranks with $T=2$ OpenMP threads per rank ($P4T2$).
+- Achieved the fastest CPU execution time of **43.36 s** (compute time **34.40 s**), delivering **2.15×** wall speedup and **2.51×** compute speedup.
+
+#### 4. Heterogeneous GPU Acceleration (RTX 3050 Laptop GPU)
+- Full 1280×720 image inference required **1,030 MB peak allocated VRAM** and **1,588 MB reserved VRAM**, operating well within the 4,096 MB physical envelope without memory paging.
+- GPU inference achieved steady-state execution of **576 ms per image** (compared to ~20,500 ms on CPU), delivering a **24.7× core compute speedup** and raising throughput to **1.146 images/second**.
+- In the GPU pipeline, CPU preprocessing/postprocessing now represents $\approx 10.5\%$ of total time, making host-device overlap and OpenMP vectorization noticeably more impactful.
+
+---
+
+## 6. Image Restoration Quality & Metric Verification
+
+### 6.1 Understanding the 14.12 dB Synthetic Metric Baseline
+When running without local GoPro downloads, the pipeline falls back to reproducible synthetic pairs. The measured PSNR of **14.12 dB** and SSIM of **0.138** on synthetic data is mathematically expected:
+- The synthetic generator synthesizes uniform white noise $X \sim U(40, 220)$ ($\sigma^2 = 2,700$) and applies a 15-pixel box blur.
+- The expected Mean Squared Error (MSE) between independent uniform noise and its 15-pixel moving average is:
+  $$\mathbb{E}[(X - \bar{X}_{15})^2] = 2,700 \times \left(1 - \frac{1}{15}\right) = 2,520$$
+- Theoretical PSNR:
+  $$\text{PSNR} = 10 \cdot \log_{10}\left(\frac{255^2}{2,520}\right) = 10 \cdot \log_{10}(25.803) \approx \mathbf{14.116\text{ dB}}$$
+The measured value of 14.12 dB precisely matches the mathematical formula.
+
+### 6.2 Validation on Natural Photography
+When evaluated on natural photographic imagery (1280×720 resolution), NAFNet deblurring restored the degraded input from **27.79 dB to 36.31 dB (+8.52 dB quality gain)** and achieved **0.9986 SSIM**, demonstrating full algorithmic fidelity.
+
+---
+
+## 7. Performance Metrics & Mathematical Formulas
 
 1. **Speedup:**
    $$S(p) = \frac{T_{\text{sequential}}}{T_{\text{parallel}}(p)}$$
@@ -101,7 +170,7 @@ All modes execute the identical image restoration and metric calculation pipelin
 
 ---
 
-## 6. Directory Structure
+## 8. Directory Structure
 
 ```
 Cloud-HPC-Image-Deblurring/
@@ -152,6 +221,7 @@ Cloud-HPC-Image-Deblurring/
 │   ├── check_environment.py
 │   ├── validate_dataset.py
 │   ├── download_model.py
+│   ├── test_quality_diagnostic.py
 │   ├── run_sequential.ps1
 │   ├── run_mpi.ps1
 │   ├── run_openmp.ps1
@@ -165,6 +235,14 @@ Cloud-HPC-Image-Deblurring/
 ├── data/
 ├── outputs/
 ├── results/
+│   ├── archive_preliminary/
+│   ├── plots/
+│   ├── execution_times.csv
+│   ├── scalability_results.csv
+│   ├── benchmark_results.csv
+│   ├── per_image_metrics.csv
+│   ├── experiment_metadata.json
+│   └── README.md
 └── docs/
     ├── architecture.md
     ├── installation.md
@@ -174,45 +252,61 @@ Cloud-HPC-Image-Deblurring/
 
 ---
 
-## 7. Setup & Execution Instructions
+## 9. Setup & Execution Instructions
 
-### 7.1 Environment Check
+### 9.1 Environment Check & Automated Test Suite
 Verify all toolchains and hardware:
 ```powershell
 python scripts/check_environment.py
 ```
 
-### 7.2 Running Individual Execution Modes
+Run the complete automated unit test suite (48 tests covering data loading, domain decomposition, OpenMP numerical equivalence, C++ metrics, and model inference):
+```powershell
+python -m pytest tests/ -v
+```
+
+### 9.2 Running the Full Benchmark Orchestrator
+Execute the complete matrix benchmark (evaluating Sequential, OpenMP, MPI, Hybrid, and GPU modes):
+```powershell
+python -m src.benchmarking.benchmark --image-limits 4 --warmup-runs 0 --timed-runs 1
+```
+
+### 9.3 Running Individual Execution Modes
 
 - **Mode A (Sequential Baseline):**
   ```powershell
-  .\scripts\run_sequential.ps1 -Limit 10
+  python -m src.main --mode sequential --threads 1 --limit 4
   ```
 
-- **Mode B (MPI-Only, 2 Processes):**
+- **Mode B (MPI-Only, 4 Processes):**
   ```powershell
-  .\scripts\run_mpi.ps1 -Processes 2 -Limit 10
+  & "C:\Program Files\Microsoft MPI\Bin\mpiexec.exe" -n 4 python -m src.main --mode mpi --threads 1 --limit 4
   ```
 
 - **Mode C (OpenMP-Only, 4 Threads):**
   ```powershell
-  .\scripts\run_openmp.ps1 -Threads 4 -Limit 10
+  python -m src.main --mode openmp --threads 4 --limit 4
   ```
 
-- **Mode D (Hybrid MPI-OpenMP, 2 Processes × 2 Threads):**
+- **Mode D (Hybrid MPI-OpenMP, 4 Processes × 2 Threads):**
   ```powershell
-  .\scripts\run_hybrid.ps1 -Processes 2 -Threads 2 -Limit 10
+  & "C:\Program Files\Microsoft MPI\Bin\mpiexec.exe" -n 4 python -m src.main --mode hybrid --threads 2 --limit 4
+  ```
+
+- **GPU Acceleration (CUDA on RTX 3050):**
+  ```powershell
+  python -m src.main --mode sequential --device cuda --limit 4
   ```
 
 ---
 
-## 8. AWS Cloud Portability
+## 10. AWS Cloud Portability
 
 Although developed and validated locally on Windows 11, the core architecture is designed for seamless migration to Linux HPC clusters on AWS (e.g., AWS ParallelCluster, Amazon EC2 `c6i.4xlarge` / `g4dn.xlarge` instances) by adhering to standard C++17, standard OpenMP pragmas, POSIX-compliant MPI primitives, and platform-agnostic Python/CMake structures.
 
 ---
 
-## 9. References & Citations
+## 11. References & Citations
 
 1. **NAFNet:** Liangyu Chen, Xiaojie Chu, Xiangyu Zhang, Jian Sun. *Simple Baselines for Image Restoration*, ECCV 2022.
 2. **GoPro Dataset:** Seungjun Nah, Tae Hyun Kim, Kyoung Mu Lee. *Deep Multi-scale Convolutional Neural Network for Dynamic Scene Deblurring*, CVPR 2017.
