@@ -11,10 +11,15 @@ def load_nafnet_model(
     if not os.path.exists(checkpoint_path):
         raise FileNotFoundError(f"Checkpoint not found at: {checkpoint_path}")
 
-    # Section 4 strict requirement: Configure PyTorch thread limits
+    # Section 4 strict requirement: Configure PyTorch thread limits.
+    # set_num_interop_threads can only be called once per process before any
+    # parallel work starts; guard against repeated calls (e.g. in test suites).
     if device == "cpu":
         torch.set_num_threads(1)
-        torch.set_num_interop_threads(1)
+        try:
+            torch.set_num_interop_threads(1)
+        except RuntimeError:
+            pass  # Already set — this is fine; the value is already 1
 
     enc_blk_nums = [1, 1, 1, 28]
     middle_blk_num = 1

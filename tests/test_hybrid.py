@@ -57,53 +57,45 @@ class TestHybridLogic(unittest.TestCase):
     )
     def test_openmp_threads_dont_change_inference_output(self):
         """
-        Running InferenceEngine with 1 and 4 threads must yield the same
+        Running DeblurInferenceEngine with 1 and 4 threads must yield the same
         output image (max pixel diff = 0 for uint8 output).
         This validates the OpenMP isolation strategy used in hybrid mode.
         """
-        import torch
         from src.data.dataset import GoProDataset
-        from src.inference.inference_engine import InferenceEngine
+        from src.inference.model_loader import load_nafnet_model
+        from src.inference.inference_engine import DeblurInferenceEngine
 
         # Shared synthetic test image — blur is the input
-        blur, _sharp, _name = GoProDataset.create_synthetic_pair(H=128, W=128)
+        blur, sharp, _name = GoProDataset.create_synthetic_pair(H=128, W=128)
+
+        model = load_nafnet_model(str(WEIGHTS_PATH), device="cpu")
 
         # 1-thread engine
-        engine_1t = InferenceEngine(
-            checkpoint_path=str(WEIGHTS_PATH),
-            device="cpu",
-            num_threads=1,
-        )
-        result_1t = engine_1t.process_image(blur)
+        engine_1t = DeblurInferenceEngine(model, device="cpu", threads=1)
+        result_1t, _ = engine_1t.process_image(blur, sharp)
 
         # 4-thread engine
-        engine_4t = InferenceEngine(
-            checkpoint_path=str(WEIGHTS_PATH),
-            device="cpu",
-            num_threads=4,
-        )
-        result_4t = engine_4t.process_image(blur)
+        engine_4t = DeblurInferenceEngine(model, device="cpu", threads=4)
+        result_4t, _ = engine_4t.process_image(blur, sharp)
 
         diff = np.abs(result_1t.astype(np.int32) - result_4t.astype(np.int32)).max()
         self.assertEqual(diff, 0,
-                         f"InferenceEngine: max pixel diff 1t vs 4t = {diff} (must be 0)")
+                         f"DeblurInferenceEngine: max pixel diff 1t vs 4t = {diff} (must be 0)")
 
     @unittest.skipUnless(
         Path("weights/NAFNet-GoPro-width32.pth").exists(),
         "NAFNet weights not found — skipping"
     )
     def test_inference_engine_output_shape(self):
-        """InferenceEngine must return an array with the same H×W×3 shape as the input."""
+        """DeblurInferenceEngine must return an array with the same H×W×3 shape as the input."""
         from src.data.dataset import GoProDataset
-        from src.inference.inference_engine import InferenceEngine
+        from src.inference.model_loader import load_nafnet_model
+        from src.inference.inference_engine import DeblurInferenceEngine
 
-        blur, _sharp, _name = GoProDataset.create_synthetic_pair(H=64, W=96)
-        engine = InferenceEngine(
-            checkpoint_path=str(WEIGHTS_PATH),
-            device="cpu",
-            num_threads=1,
-        )
-        output = engine.process_image(blur)
+        blur, sharp, _name = GoProDataset.create_synthetic_pair(H=64, W=96)
+        model = load_nafnet_model(str(WEIGHTS_PATH), device="cpu")
+        engine = DeblurInferenceEngine(model, device="cpu", threads=1)
+        output, _ = engine.process_image(blur, sharp)
         self.assertEqual(output.shape, blur.shape,
                          f"Output shape {output.shape} != input shape {blur.shape}")
 
