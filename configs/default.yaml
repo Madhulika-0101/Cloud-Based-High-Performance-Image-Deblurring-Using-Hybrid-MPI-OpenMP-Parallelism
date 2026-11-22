@@ -1,0 +1,23 @@
+# Default Pipeline Configuration
+execution:
+  mode: "sequential"       # options: sequential, mpi, openmp, hybrid
+  threads: 1              # OpenMP thread count
+  processes: 1            # MPI process count (for reporting/launcher)
+  batch_size: 1           # Images per inference batch
+  device: "cpu"           # Primary HPC evaluation is cpu; "cuda" optional
+
+dataset:
+  root_dir: "data/GoPro"
+  split: "test"           # options: train, test
+  limit: null             # maximum images to process (null for all)
+  shuffle: false
+
+model:
+  config_path: "configs/model.yaml"
+  checkpoint_path: "weights/NAFNet-GoPro-width32.pth"
+  width: 32
+
+output:
+  save_images: false
+  output_dir: "outputs/images"
+  results_dir: "results"

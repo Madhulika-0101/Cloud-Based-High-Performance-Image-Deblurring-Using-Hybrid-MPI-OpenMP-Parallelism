@@ -1,0 +1,32 @@
+# Benchmarking Suite Configuration
+benchmarks:
+  image_limits: [8, 16, 50, 100]
+  repetitions: 3
+  warmup_runs: 1
+
+configurations:
+  - mode: "sequential"
+    processes: 1
+    threads: 1
+  - mode: "openmp"
+    processes: 1
+    threads: 2
+  - mode: "openmp"
+    processes: 1
+    threads: 4
+  - mode: "mpi"
+    processes: 2
+    threads: 1
+  - mode: "mpi"
+    processes: 4
+    threads: 1
+  - mode: "hybrid"
+    processes: 2
+    threads: 2
+  - mode: "hybrid"
+    processes: 2
+    threads: 4
+
+output:
+  csv_file: "results/benchmark_results.csv"
+  plots_dir: "results/plots"

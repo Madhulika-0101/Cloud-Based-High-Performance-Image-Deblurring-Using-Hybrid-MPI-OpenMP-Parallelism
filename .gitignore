@@ -1,0 +1,90 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# uv
+.uv/
+
+# C++ / MSVC / CMake
+x64/
+x86/
+[Bb]in/
+[Oo]bj/
+*.obj
+*.pdb
+*.idb
+*.lib
+*.exp
+*.ilk
+*.suo
+*.user
+*.userosscache
+*.sln.docstates
+.vs/
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+Testing/
+Makefile
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+_deps/
+*.vcxproj
+*.vcxproj.filters
+
+# Datasets and Large Files
+data/GoPro/
+data/*.zip
+data/*.tar*
+
+# Pretrained Weights (keep README, ignore large binary checkpoints)
+weights/*.pth
+weights/*.pt
+weights/*.onnx
+!weights/README.md
+
+# Benchmark Outputs and Visualizations
+outputs/images/
+results/*.png
+results/*.csv
+!results/README.md
+!outputs/README.md
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log

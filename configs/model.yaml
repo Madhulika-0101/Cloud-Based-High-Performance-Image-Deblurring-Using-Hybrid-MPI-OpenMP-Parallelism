@@ -1,0 +1,15 @@
+# NAFNet Model Configuration (ECCV 2022)
+network_g:
+  type: "NAFNet"
+  width: 32
+  enc_blk_nums: [1, 1, 1, 28]
+  middle_blk_num: 1
+  dec_blk_nums: [1, 1, 1, 1]
+  img_channel: 3
+
+preprocessing:
+  pad_divisor: 64         # NAFNet requires dimensions divisible by 64
+  normalize_range: [0.0, 1.0]
+
+evaluation:
+  metrics: ["psnr", "ssim"]
