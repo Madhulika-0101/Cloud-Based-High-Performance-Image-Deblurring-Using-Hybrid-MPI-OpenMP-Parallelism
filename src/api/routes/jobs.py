@@ -6,7 +6,10 @@ from typing import Optional, List
 import cv2
 import numpy as np
 import psutil
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None
 from fastapi import APIRouter, UploadFile, File, Form, HTTPException, Depends, Query
 from fastapi.responses import FileResponse
 
@@ -127,7 +130,8 @@ async def submit_job(
         sharp_filename = reference_image.filename
 
     # 4. Validate Device
-    if device == InferenceDevice.CUDA and not torch.cuda.is_available():
+    cuda_available = torch.cuda.is_available() if torch is not None else False
+    if device == InferenceDevice.CUDA and not cuda_available:
         raise HTTPException(
             status_code=400,
             detail="CUDA device requested, but CUDA is not available on this host.",
