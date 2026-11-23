@@ -246,11 +246,14 @@ class HPCJobManager:
 
         self._jobs[job_id] = job_data
         self._persist_job(job_data)
-        # Mark active immediately to eliminate any race condition before background task starts
-        self._active_job_id = job_id
 
-        # Launch asynchronous execution in background task
-        asyncio.create_task(self._execute_job_task(job_id))
+        # If local inference engine is available and not in remote worker mode, execute locally
+        if HPC_LOCAL_ENGINE_AVAILABLE and not os.environ.get("HPC_WORKER_MODE"):
+            self._active_job_id = job_id
+            asyncio.create_task(self._execute_job_task(job_id))
+        else:
+            job_data["logs"].append(f"[{submitted_at}] Job queued in cloud hub, awaiting HPC compute worker...")
+            self._persist_job(job_data)
 
         return JobSubmissionResponse(
             job_id=job_id,
@@ -421,3 +424,68 @@ class HPCJobManager:
         job_data["stage"] = JobStage.COMPLETED.value
         job_data["elapsed_seconds"] = total_wall_s
         log(f"Job completed successfully in {total_wall_s}s. Compute time: {timing_breakdown['total_compute_ms']:.1f}ms.")
+
+    def get_pending_job_for_worker(self) -> Optional[Dict[str, Any]]:
+        """Finds the next queued job for a remote HPC compute worker to process."""
+        for jid, job in self._jobs.items():
+            if job.get("status") == JobStatus.QUEUED.value:
+                job["status"] = JobStatus.RUNNING.value
+                job["stage"] = JobStage.RUNNING.value
+                job["started_at"] = datetime.now(timezone.utc).isoformat()
+                ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+                job["logs"].append(f"[{ts}] Dispatched to connected HPC compute worker.")
+                self._active_job_id = jid
+                self._persist_job(job)
+                return job
+        return None
+
+    def complete_job_from_worker(
+        self,
+        job_id: str,
+        restored_bytes: bytes,
+        quality_metrics: Dict[str, Any],
+        timing_breakdown: Dict[str, Any],
+        logs: List[str],
+        image_info: Optional[Dict[str, Any]] = None,
+    ):
+        """Finalizes a job executed by a remote HPC compute worker."""
+        job_data = self.get_job(job_id)
+        if not job_data:
+            raise KeyError(f"Job '{job_id}' not found.")
+
+        # Save restored image
+        out_path = Path(job_data["files"]["restored_deblur"])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_path, "wb") as f:
+            f.write(restored_bytes)
+
+        if image_info:
+            job_data["image_info"] = image_info
+        job_data["quality_metrics"] = quality_metrics
+        job_data["timing_breakdown"] = timing_breakdown
+        if logs:
+            job_data["logs"].extend(logs)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        job_data["completed_at"] = now_iso
+        job_data["status"] = JobStatus.COMPLETED.value
+        job_data["stage"] = JobStage.COMPLETED.value
+        job_data["elapsed_seconds"] = timing_breakdown.get("total_wall_time_s", 0.0)
+        ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+        job_data["logs"].append(f"[{ts}] Completed by remote HPC worker in {job_data['elapsed_seconds']}s.")
+        self._persist_job(job_data)
+        self._active_job_id = None
+
+    def fail_job_from_worker(self, job_id: str, error_message: str):
+        """Marks a job failed from worker error."""
+        job_data = self.get_job(job_id)
+        if not job_data:
+            return
+        job_data["status"] = JobStatus.FAILED.value
+        job_data["stage"] = JobStage.FAILED.value
+        job_data["error"] = error_message
+        now_iso = datetime.now(timezone.utc).isoformat()
+        job_data["completed_at"] = now_iso
+        ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+        job_data["logs"].append(f"[{ts}] [ERROR] Worker failed: {error_message}")
+        self._persist_job(job_data)
+        self._active_job_id = None

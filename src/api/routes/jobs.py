@@ -1,6 +1,7 @@
 """HPC Deblurring Job Submission, Polling, Results, and Download routes."""
 
 import os
+import json
 from pathlib import Path
 from typing import Optional, List
 import cv2
@@ -182,6 +183,84 @@ async def submit_job(
         raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to submit job: {str(e)}")
+
+
+# ==============================================================================
+# Worker Dispatch Endpoints (HPC Distributed Compute Node Interface)
+# ==============================================================================
+
+@router.get("/worker/poll")
+async def poll_worker_task(manager: HPCJobManager = Depends(get_job_manager)):
+    """Allows a remote HPC compute worker (e.g. WSL2 on Ryzen/GPU) to poll and claim pending jobs."""
+    job = manager.get_pending_job_for_worker()
+    if not job:
+        return {"has_job": False}
+
+    jid = job["job_id"]
+    blur_name = Path(job["files"]["input_blur"]).name
+    ref_name = Path(job["files"]["reference_sharp"]).name if job.get("has_reference") and job["files"].get("reference_sharp") else None
+
+    return {
+        "has_job": True,
+        "job_id": jid,
+        "mode": job["mode"],
+        "processes": job["processes"],
+        "threads": job["threads"],
+        "device": job["device"],
+        "scheduler": job["scheduler"],
+        "has_reference": job.get("has_reference", False),
+        "input_blur_url": f"/outputs/jobs/{jid}/{blur_name}",
+        "reference_sharp_url": f"/outputs/jobs/{jid}/{ref_name}" if ref_name else None,
+    }
+
+
+@router.post("/worker/{job_id}/complete")
+async def complete_worker_job(
+    job_id: str,
+    restored_image: UploadFile = File(...),
+    quality_metrics: str = Form(...),
+    timing_breakdown: str = Form(...),
+    logs: str = Form("[]"),
+    image_info: Optional[str] = Form(None),
+    manager: HPCJobManager = Depends(get_job_manager),
+):
+    """Receives restored image and micro-benchmark telemetry from an HPC compute worker."""
+    if not is_valid_job_id(job_id):
+        raise HTTPException(status_code=404, detail="Invalid job ID format.")
+    try:
+        metrics_dict = json.loads(quality_metrics)
+        timings_dict = json.loads(timing_breakdown)
+        logs_list = json.loads(logs)
+        info_dict = json.loads(image_info) if image_info else None
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {e}")
+
+    restored_bytes = await restored_image.read()
+    try:
+        manager.complete_job_from_worker(
+            job_id=job_id,
+            restored_bytes=restored_bytes,
+            quality_metrics=metrics_dict,
+            timing_breakdown=timings_dict,
+            logs=logs_list,
+            image_info=info_dict,
+        )
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    return {"status": "ok", "job_id": job_id}
+
+
+@router.post("/worker/{job_id}/fail")
+async def fail_worker_job(
+    job_id: str,
+    error: str = Form(...),
+    manager: HPCJobManager = Depends(get_job_manager),
+):
+    """Receives error notification from an HPC compute worker."""
+    if not is_valid_job_id(job_id):
+        raise HTTPException(status_code=404, detail="Invalid job ID format.")
+    manager.fail_job_from_worker(job_id, error)
+    return {"status": "failed_recorded", "job_id": job_id}
 
 
 @router.get("/{job_id}", response_model=JobStatusResponse)
