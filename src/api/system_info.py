@@ -3,7 +3,10 @@
 import os
 import platform
 import psutil
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None
 from src.api.schemas import (
     SystemInfoResponse,
     CPUSystemInfo,
@@ -53,7 +56,7 @@ def get_system_telemetry() -> SystemInfoResponse:
     )
 
     # 3. GPU Telemetry
-    gpu_available = torch.cuda.is_available()
+    gpu_available = torch.cuda.is_available() if torch is not None else False
     device_name = None
     total_vram_mb = None
     alloc_vram_mb = None

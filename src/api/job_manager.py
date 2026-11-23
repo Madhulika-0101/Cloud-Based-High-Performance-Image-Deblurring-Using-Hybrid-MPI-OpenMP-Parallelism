@@ -15,7 +15,10 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import torch
+try:
+    import torch
+except ImportError:
+    torch = None
 import filelock
 
 JOB_ID_REGEX = re.compile(r"^job_\d{8}_\d{6}_[a-zA-Z0-9]+$")
@@ -40,9 +43,16 @@ from src.api.schemas import (
     QualityMetricsResponse,
     TimingBreakdownResponse,
 )
-from src.inference.model_loader import load_nafnet_model
-from src.inference.inference_engine import DeblurInferenceEngine
-import deblur_kernels
+try:
+    from src.inference.model_loader import load_nafnet_model
+    from src.inference.inference_engine import DeblurInferenceEngine
+    import deblur_kernels
+    HPC_LOCAL_ENGINE_AVAILABLE = True
+except ImportError:
+    load_nafnet_model = None
+    DeblurInferenceEngine = None
+    deblur_kernels = None
+    HPC_LOCAL_ENGINE_AVAILABLE = False
 
 
 class HPCBusyError(Exception):
@@ -140,6 +150,11 @@ class HPCJobManager:
 
     def _get_model(self, device: str = "cpu"):
         """Cached model retrieval."""
+        if not HPC_LOCAL_ENGINE_AVAILABLE:
+            raise RuntimeError(
+                "Local NAFNet inference engine is not available on this host. "
+                "Inference is dispatched to connected compute workers."
+            )
         if device not in self._models:
             checkpoint = "weights/NAFNet-GoPro-width32.pth"
             if not os.path.exists(checkpoint):
@@ -334,7 +349,8 @@ class HPCJobManager:
         if mode in ["sequential", "mpi"]:
             threads = 1
         os.environ["OMP_NUM_THREADS"] = str(threads)
-        deblur_kernels.set_num_threads(threads)
+        if deblur_kernels is not None:
+            deblur_kernels.set_num_threads(threads)
         log(f"Configured OpenMP with {threads} thread(s). Device: {job_data['device']}.")
 
         # 3. Model acquisition
