@@ -1,0 +1,19 @@
+# Core HPC and Computer Vision Dependencies
+torch>=2.2.0
+torchvision>=0.17.0
+numpy>=1.26.0
+opencv-python>=4.8.0
+scipy>=1.11.0
+pillow>=10.0.0
+pyyaml>=6.0.0
+psutil>=5.9.0
+tqdm>=4.66.0
+matplotlib>=3.8.0
+pybind11>=2.12.0
+mpi4py>=3.1.5
+
+# FastAPI Backend & Server
+fastapi>=0.110.0
+uvicorn[standard]>=0.28.0
+python-multipart>=0.0.9
+filelock>=3.13.0
