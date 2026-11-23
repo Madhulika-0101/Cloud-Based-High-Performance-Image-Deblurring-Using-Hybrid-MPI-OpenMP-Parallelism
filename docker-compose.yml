@@ -1,0 +1,48 @@
+# ==============================================================================
+# docker-compose.yml
+# Cloud-Based HPC Image Deblurring Multi-Container Deployment
+# ==============================================================================
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: hpc-deblur-backend
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - OMP_NUM_THREADS=4
+      - OMP_DYNAMIC=FALSE
+      - HPC_OUTPUT_DIR=outputs
+    volumes:
+      - hpc-outputs:/app/outputs
+      - hpc-results:/app/results
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+        reservations:
+          memory: 1G
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: hpc-deblur-frontend
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  hpc-outputs:
+  hpc-results:

@@ -1,0 +1,28 @@
+# ==============================================================================
+# scripts/cloud-hpc-deblur.service
+# Systemd unit file for FastAPI HPC backend daemon on Linux / EC2
+# ==============================================================================
+[Unit]
+Description=Cloud-Based HPC Image Deblurring FastAPI Backend
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/Cloud-HPC-Image-Deblurring
+ExecStart=/home/ubuntu/Cloud-HPC-Image-Deblurring/.venv/bin/uvicorn src.api.app:app --host 127.0.0.1 --port 8000 --workers 1
+Restart=on-failure
+RestartSec=5s
+
+# HPC environment variables
+Environment=OMP_NUM_THREADS=4
+Environment=OMP_DYNAMIC=FALSE
+Environment=HPC_OUTPUT_DIR=outputs
+Environment=PYTHONPATH=/home/ubuntu/Cloud-HPC-Image-Deblurring
+
+# Resource and process limits
+LimitNOFILE=65536
+LimitNPROC=4096
+
+[Install]
+WantedBy=multi-user.target

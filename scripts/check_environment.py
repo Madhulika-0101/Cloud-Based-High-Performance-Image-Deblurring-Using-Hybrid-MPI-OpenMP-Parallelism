@@ -29,18 +29,33 @@ def check_cmake():
     else:
         print("[FAIL] CMake not found in PATH.")
 
-def check_msmpi():
-    mpiexec = shutil.which("mpiexec")
+def check_mpi():
+    mpiexec = shutil.which("mpiexec") or shutil.which("mpirun")
     if mpiexec:
-        print(f"[OK] MS-MPI Runtime: {mpiexec}")
+        print(f"[OK] MPI Runtime binary: {mpiexec}")
     else:
-        print("[FAIL] mpiexec not found in PATH.")
+        print("[FAIL] mpiexec/mpirun not found in PATH.")
 
-    msmpi_inc = os.environ.get("MSMPI_INC") or r"C:\Program Files (x86)\Microsoft SDKs\MPI\Include"
-    if os.path.exists(os.path.join(msmpi_inc, "mpi.h")):
-        print(f"[OK] MS-MPI SDK headers found at: {msmpi_inc}")
+    if sys.platform == "win32":
+        msmpi_inc = os.environ.get("MSMPI_INC") or r"C:\Program Files (x86)\Microsoft SDKs\MPI\Include"
+        if os.path.exists(os.path.join(msmpi_inc, "mpi.h")):
+            print(f"[OK] MS-MPI SDK headers found at: {msmpi_inc}")
+        else:
+            print(f"[WARN] MS-MPI SDK (mpi.h) not found at: {msmpi_inc}. Please install msmpisdk.msi.")
     else:
-        print(f"[WARN] MS-MPI SDK (mpi.h) not found at: {msmpi_inc}. Please install msmpisdk.msi.")
+        # Linux (OpenMPI / MPICH)
+        has_mpi_h = any(
+            os.path.exists(p) for p in [
+                "/usr/include/mpi/mpi.h",
+                "/usr/include/x86_64-linux-gnu/openmpi/mpi.h",
+                "/usr/lib/x86_64-linux-gnu/openmpi/include/mpi.h",
+                "/usr/include/mpich/mpi.h",
+            ]
+        )
+        if has_mpi_h:
+            print("[OK] Linux MPI headers found.")
+        else:
+            print("[WARN] Linux MPI headers (mpi.h) not found in standard paths. (Install: sudo apt install libopenmpi-dev)")
 
 def check_weights():
     w32 = os.path.join("weights", "NAFNet-GoPro-width32.pth")
@@ -57,7 +72,7 @@ def main():
     check_python()
     check_pytorch()
     check_cmake()
-    check_msmpi()
+    check_mpi()
     check_weights()
     print("=" * 60)
 

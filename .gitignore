@@ -76,10 +76,20 @@ weights/*.onnx
 
 # Benchmark Outputs and Visualizations
 outputs/images/
+outputs/jobs/
+outputs/browser_evidence/
+outputs/*.png
+data/browser_tests/
 results/*.png
 results/*.csv
 !results/README.md
 !outputs/README.md
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+frontend/.env.local
 
 # IDE & OS
 .vscode/

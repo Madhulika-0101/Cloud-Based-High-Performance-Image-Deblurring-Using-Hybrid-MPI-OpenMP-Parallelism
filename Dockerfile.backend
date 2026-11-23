@@ -1,0 +1,87 @@
+# ==============================================================================
+# Dockerfile.backend
+# Production container for Cloud-Based HPC Image Deblurring API (Linux)
+# ==============================================================================
+FROM python:3.12-slim-bookworm AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+# Install build dependencies, C++ compiler, OpenMP, CMake, and OpenMPI
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    git \
+    libopenmpi-dev \
+    openmpi-bin \
+    libgomp1 \
+    libgl1 \
+    libglib2.0-0 \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Install Python package dependencies (CPU PyTorch by default for lightweight cloud deployment)
+COPY requirements-linux.txt .
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel && \
+    pip install --no-cache-dir -r requirements-linux.txt
+
+# Copy C++ source and CMake configuration
+COPY cpp/ cpp/
+COPY CMakeLists.txt .
+
+# Compile C++ OpenMP extension (.so) for Linux
+RUN cmake -B build -DCMAKE_BUILD_TYPE=Release && \
+    cmake --build build --config Release -j$(nproc) && \
+    cp build/deblur_kernels*.so .
+
+# ==============================================================================
+# Runtime Stage
+# ==============================================================================
+FROM python:3.12-slim-bookworm AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    OMP_NUM_THREADS=4 \
+    OMP_DYNAMIC=FALSE \
+    HPC_OUTPUT_DIR=outputs
+
+# Install runtime dependencies only (OpenMP, OpenMPI runtime, OpenCV runtime libs)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    openmpi-bin \
+    libopenmpi3 \
+    libgomp1 \
+    libgl1 \
+    libglib2.0-0 \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Copy installed Python packages and compiled extension from builder
+COPY --from=builder /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
+COPY --from=builder /usr/local/bin /usr/local/bin
+COPY --from=builder /app/deblur_kernels*.so /app/
+
+# Copy application source code, weights, results, and configs
+COPY src/ src/
+COPY weights/ weights/
+COPY results/ results/
+COPY pyproject.toml .
+
+# Create persistent output directories
+RUN mkdir -p outputs/jobs outputs/images results/plots
+
+# Verify extension is functional
+RUN python -c "import deblur_kernels; deblur_kernels.set_num_threads(2); print('C++ OpenMP extension verified on Linux!')"
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -f http://localhost:8000/api/health || exit 1
+
+# Production ASGI server with 1 worker to guarantee HPC engine lock isolation
+CMD ["uvicorn", "src.api.app:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
