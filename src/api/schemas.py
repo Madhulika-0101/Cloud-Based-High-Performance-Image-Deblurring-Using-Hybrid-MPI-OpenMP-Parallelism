@@ -32,6 +32,7 @@ class JobStatus(str, Enum):
 
 class JobStage(str, Enum):
     QUEUED = "queued"
+    RUNNING = "running"
     PREPROCESSING = "preprocessing"
     MODEL_INFERENCE = "model_inference"
     POSTPROCESSING = "postprocessing"

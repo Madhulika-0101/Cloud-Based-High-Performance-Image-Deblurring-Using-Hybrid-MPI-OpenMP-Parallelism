@@ -93,8 +93,9 @@ class HPCJobManager:
                     try:
                         with open(meta_file, "r", encoding="utf-8") as f:
                             data = json.load(f)
-                            # Recover any jobs that were interrupted by an unexpected server restart
-                            if data.get("status") in [JobStatus.RUNNING.value, JobStatus.QUEUED.value]:
+                            # Recover any running jobs that were interrupted by an unexpected server restart.
+                            # Queued jobs are preserved so connected HPC workers can claim them.
+                            if data.get("status") == JobStatus.RUNNING.value:
                                 data["status"] = JobStatus.FAILED.value
                                 data["stage"] = JobStage.FAILED.value
                                 data["error"] = "Job was interrupted by server restart or process termination."
@@ -429,14 +430,24 @@ class HPCJobManager:
         """Finds the next queued job for a remote HPC compute worker to process."""
         for jid, job in self._jobs.items():
             if job.get("status") == JobStatus.QUEUED.value:
-                job["status"] = JobStatus.RUNNING.value
-                job["stage"] = JobStage.RUNNING.value
-                job["started_at"] = datetime.now(timezone.utc).isoformat()
-                ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
-                job["logs"].append(f"[{ts}] Dispatched to connected HPC compute worker.")
-                self._active_job_id = jid
-                self._persist_job(job)
-                return job
+                prev_status = job.get("status")
+                prev_stage = job.get("stage")
+                prev_started_at = job.get("started_at")
+                try:
+                    job["status"] = JobStatus.RUNNING.value
+                    job["stage"] = JobStage.PREPROCESSING.value
+                    job["started_at"] = datetime.now(timezone.utc).isoformat()
+                    ts = datetime.now(timezone.utc).strftime("%H:%M:%S")
+                    job["logs"].append(f"[{ts}] Dispatched to connected HPC compute worker.")
+                    self._active_job_id = jid
+                    self._persist_job(job)
+                    return job
+                except Exception:
+                    job["status"] = prev_status
+                    job["stage"] = prev_stage
+                    job["started_at"] = prev_started_at
+                    self._active_job_id = None
+                    raise
         return None
 
     def complete_job_from_worker(

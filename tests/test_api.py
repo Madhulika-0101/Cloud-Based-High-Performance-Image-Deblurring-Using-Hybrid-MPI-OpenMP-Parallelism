@@ -2,6 +2,7 @@
 
 import io
 import time
+import json
 import cv2
 import numpy as np
 import pytest
@@ -344,3 +345,168 @@ class TestAPIGenuineEndToEndIntegration:
         assert timings["inference_ms"] > 0
         assert timings["postprocessing_ms"] > 0
         assert timings["metric_calculation_ms"] > 0
+
+
+# ==============================================================================
+# 5. Worker Dispatch Protocol Tests (Option A Architecture)
+# ==============================================================================
+
+class TestWorkerDispatchProtocol:
+    """Verifies that the API hub correctly negotiates tasks with remote compute workers."""
+
+    @pytest.fixture(autouse=True)
+    def clean_worker_queue(self):
+        """Ensures the job manager queue and active job state are clear before each test."""
+        from src.api.routes.jobs import get_job_manager
+        manager = get_job_manager()
+        manager._active_job_id = None
+        # Drain any lingering queued jobs from prior runs for test isolation
+        for job in list(manager._jobs.values()):
+            if job.get("status") == "queued":
+                job["status"] = "failed"
+                job["stage"] = "failed"
+                job["error"] = "Drained for test isolation"
+                manager._persist_job(job)
+        yield
+        manager._active_job_id = None
+
+    def test_worker_poll_empty(self, client):
+        """Worker poll returns has_job=False when no jobs are queued."""
+        resp = client.get("/api/jobs/worker/poll")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data.get("has_job") is False
+
+    def test_worker_poll_claim_and_complete(self, client, synthetic_images, monkeypatch):
+        """Tests end-to-end worker lifecycle: poll/claim, complete submission, and verification."""
+        monkeypatch.setenv("HPC_WORKER_MODE", "1")
+        blur_bytes, sharp_bytes = synthetic_images
+
+        # 1. Submit a job (in worker mode, it stays queued for remote worker)
+        files = {
+            "image": ("blurry_sample.png", blur_bytes, "image/png"),
+            "reference_image": ("sharp_ground_truth.png", sharp_bytes, "image/png"),
+        }
+        resp = client.post(
+            "/api/jobs",
+            files=files,
+            data={"mode": "openmp", "processes": 1, "threads": 4, "device": "cpu"},
+        )
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+
+        # 2. Worker polls and claims the job
+        poll_resp = client.get("/api/jobs/worker/poll")
+        assert poll_resp.status_code == 200
+        poll_data = poll_resp.json()
+        assert poll_data.get("has_job") is True
+        assert poll_data["job_id"] == job_id
+        assert poll_data["mode"] == "openmp"
+        assert poll_data["threads"] == 4
+        assert poll_data["has_reference"] is True
+        assert "input_blur_url" in poll_data
+
+        # 3. Verify job status transitioned to running and preprocessing
+        status_resp = client.get(f"/api/jobs/{job_id}")
+        assert status_resp.status_code == 200
+        status_data = status_resp.json()
+        assert status_data["status"] == "running"
+        assert status_data["stage"] == "preprocessing"
+
+        # 4. A second poll immediately returns has_job=False
+        second_poll = client.get("/api/jobs/worker/poll")
+        assert second_poll.status_code == 200
+        assert second_poll.json().get("has_job") is False
+
+        # 5. Worker completes the job
+        restored_dummy = blur_bytes  # Use valid image bytes
+        complete_payload = {
+            "quality_metrics": json.dumps({
+                "reference_available": True,
+                "psnr_db": 31.45,
+                "ssim": 0.9234,
+                "note": "Evaluated on remote worker node",
+            }),
+            "timing_breakdown": json.dumps({
+                "preprocessing_ms": 12.3,
+                "inference_ms": 150.4,
+                "postprocessing_ms": 8.1,
+                "metric_calculation_ms": 5.2,
+                "total_compute_ms": 176.0,
+                "total_wall_time_s": 0.25,
+            }),
+            "logs": json.dumps(["[Worker] Model executed successfully."]),
+            "image_info": json.dumps({
+                "original_height": 128,
+                "original_width": 128,
+                "padded_height": 128,
+                "padded_width": 128,
+                "channels": 3,
+            }),
+        }
+        complete_files = {
+            "restored_image": ("restored_deblur.png", restored_dummy, "image/png"),
+        }
+        comp_resp = client.post(
+            f"/api/jobs/worker/{job_id}/complete",
+            data=complete_payload,
+            files=complete_files,
+        )
+        assert comp_resp.status_code == 200
+        assert comp_resp.json()["status"] == "ok"
+
+        # 6. Verify job is now completed with full results
+        result_resp = client.get(f"/api/jobs/{job_id}/result")
+        assert result_resp.status_code == 200
+        result = result_resp.json()
+        assert result["status"] == "completed"
+        assert result["quality_metrics"]["psnr_db"] == 31.45
+        assert result["timing_breakdown"]["total_wall_time_s"] == 0.25
+
+    def test_worker_fail_reporting(self, client, synthetic_images, monkeypatch):
+        """Worker can report execution failure and record error message."""
+        monkeypatch.setenv("HPC_WORKER_MODE", "1")
+        blur_bytes, _ = synthetic_images
+
+        # Submit job
+        files = {"image": ("blurry_sample.png", blur_bytes, "image/png")}
+        resp = client.post("/api/jobs", files=files, data={"mode": "sequential"})
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+
+        # Worker claims job
+        client.get("/api/jobs/worker/poll")
+
+        # Worker reports failure
+        fail_resp = client.post(
+            f"/api/jobs/worker/{job_id}/fail",
+            data={"error": "Worker out of memory during NAFNet forward pass."},
+        )
+        assert fail_resp.status_code == 200
+
+        # Check job status is failed
+        status_resp = client.get(f"/api/jobs/{job_id}")
+        assert status_resp.status_code == 200
+        assert status_resp.json()["status"] == "failed"
+        assert "out of memory" in status_resp.json()["error"]
+
+    def test_persisted_queued_jobs_preserved_on_restart(self, client, synthetic_images, monkeypatch):
+        """Queued jobs are preserved (not marked failed) when job manager restarts."""
+        from src.api.job_manager import HPCJobManager
+        from src.api.routes.jobs import get_job_manager
+
+        monkeypatch.setenv("HPC_WORKER_MODE", "1")
+        blur_bytes, _ = synthetic_images
+
+        files = {"image": ("blurry_sample.png", blur_bytes, "image/png")}
+        resp = client.post("/api/jobs", files=files, data={"mode": "sequential"})
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+
+        # Simulate job manager restart by creating a new instance on the same directory
+        manager = get_job_manager()
+        new_manager = HPCJobManager(base_output_dir=str(manager.base_output_dir))
+        reloaded_job = new_manager.get_job(job_id)
+        assert reloaded_job is not None
+        assert reloaded_job["status"] == "queued"
+
