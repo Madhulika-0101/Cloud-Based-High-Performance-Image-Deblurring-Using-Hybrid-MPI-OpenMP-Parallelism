@@ -4,6 +4,7 @@
 [![uv](https://img.shields.io/badge/managed%20by-uv-orange.svg)](https://astral.sh/uv)
 [![MSVC OpenMP](https://img.shields.io/badge/OpenMP-MSVC%20v19.44-green.svg)](https://visualstudio.microsoft.com/)
 [![MPI](https://img.shields.io/badge/MPI-MS--MPI%20v10.1-red.svg)](https://github.com/microsoft/Microsoft-MPI)
+[![AWS EC2](https://img.shields.io/badge/AWS%20EC2-Ubuntu%2024.04%20t3.small-FF9900.svg)](docs/deployment/FINAL_DEPLOYMENT_REPORT.md)
 
 ---
 
@@ -19,8 +20,9 @@ Core engineering and HPC objectives:
   - *Single-image worker mode (`src/worker/mpi_runner.py`):* Partitions individual high-resolution images into overlapping horizontal strips with a **64 px halo** across MPI ranks and stitches the core slices back on Rank 0.
 - **Shared-memory parallelism (C++17 + OpenMP via `pybind11`):** Accelerates RGB uint8↔float32 normalization, HWC↔CHW layout transposition, reflection padding/cropping, MSE, PSNR, and SSIM in `deblur_kernels`, while pinning PyTorch CPU inference to `torch.set_num_threads(1)` to avoid thread oversubscription.
 - **Hybrid MPI + OpenMP execution:** Combines $P$ distributed MPI ranks with $T$ OpenMP threads per rank.
-- **Cloud API Hub + Remote Compute Worker (Option A):** Keeps the AWS EC2 control plane lightweight (Nginx + FastAPI + React static bundle) while dispatching heavy MPI/OpenMP/PyTorch jobs over HTTP polling to a remote HPC compute worker.
-- **Reproducible empirical benchmarking:** Evaluates strong scaling, speedup, parallel efficiency, throughput, and variance across Sequential, OpenMP, MPI, and Hybrid configurations.
+- **Cloud API Hub + Remote Compute Worker (Option A):** Keeps the AWS EC2 control plane lightweight (Nginx + FastAPI + React static bundle, zero PyTorch/MPI/OpenMP dependencies) while dispatching heavy MPI/OpenMP/PyTorch jobs over HTTP polling to a remote Windows HPC compute worker.
+- **Hardened Deployment, Rollback & AWS Lifecycle Automation:** Implements a security-audited, fail-closed 6-stage deployment/rollback workflow (`scripts/deploy/`) verified on both Windows and native Ubuntu 24.04 Linux, paired with `hpc_aws_control.{sh,ps1}` (`up` / `down` / `status`) for one-command EC2 startup, graceful shutdown, and AWS billing hygiene checks.
+- **Reproducible empirical benchmarking:** Evaluates strong scaling, speedup, parallel efficiency, throughput, and variance across Sequential, OpenMP, MPI, and Hybrid configurations locally and end-to-end across AWS EC2.
 
 ---
 
@@ -99,7 +101,7 @@ uv run python scripts/check_environment.py
   python3 scripts/check_environment.py
   ```
 - **Lightweight EC2 API Hub (no PyTorch, MPI, or weights required at runtime):**
-  `scripts/deploy_ec2.sh` and `scripts/cloud-hpc-deblur.service` show the bare-metal EC2 setup (`uvicorn src.api.app:app --host 127.0.0.1 --port 8000 --workers 1` behind `scripts/nginx-baremetal.conf`). When running in hub-only mode, set `HPC_WORKER_MODE=1` so `GET /api/system` reports `execution_source: "api_hub_only"` until a remote worker heartbeat connects.
+  `scripts/deploy_ec2.sh` and `scripts/cloud-hpc-deblur.service` provide the initial bare-metal EC2 bootstrap (`uvicorn src.api.app:app --host 127.0.0.1 --port 8000 --workers 1` behind `scripts/nginx-baremetal.conf`). Subsequent production updates and rollbacks use the hardened 6-stage workflow in [`scripts/deploy/`](scripts/deploy/) (`deploy_phase7_3_1.ps1`, `rollback_phase7_3_1.ps1`, `bash/00_preflight.sh`–`05_rollback.sh`, and `lib/deploy_helper.py`), which enforces `HPC_WORKER_MODE=1` via a verified `systemd` drop-in so `GET /api/system` reports `execution_source: "api_hub_only"` until a remote worker heartbeat connects.
 
 ### 4.4 Frontend Setup
 ```powershell
@@ -149,7 +151,7 @@ uv run uvicorn src.api.app:app --host 127.0.0.1 --port 8000 --workers 1
 ```powershell
 uv run python -m src.worker.client --api-url http://127.0.0.1:8000 --poll-interval 2.0 --device cpu
 ```
-*(For the live EC2 hub, point `--api-url` to `http://13.238.195.73`. Note: Phase 1–5 MPI/Hybrid updates have not been deployed to EC2 yet—see Section 8.)*
+*(For AWS EC2, start the hub with `scripts/deploy/hpc_aws_control.ps1 up` or `scripts/deploy/hpc_aws_control.sh up`, which prints the current EC2 public IP and exact `--api-url http://<EC2_PUBLIC_IP>` worker command—see Section 8.)*
 
 **Terminal 3 (Optional local dev UI) — Start Vite Dev Server:**
 ```powershell
@@ -195,11 +197,19 @@ uv run python -m src.benchmarking.benchmark --image-limits 4 --no-gpu --warmup-r
 | **Frontend Lint & Typecheck** | `npm --prefix frontend run lint` and `tsc` | **0 warnings, 0 errors** across 20 files; `tsc` exited 0 |
 | **Frontend Production Build** | `npm --prefix frontend run build` | Exited 0 (`frontend/dist/`, relative `/api` URLs via `frontend/.env.production`) |
 | **Headless Browser E2E** | `node scripts/e2e_browser_test.mjs` | Passed against local hub + worker (offline notice, dual telemetry cards, OpenMP, MPI 2P, Hybrid 2P×2T, Analytics, History) |
+| **Deployment Security Unit Suite** | `uv run python scripts/deploy/tests/test_security_unit.py` | **24 passed, 0 failed** on Windows 11 and Ubuntu 24.04 WSL2 (JSON manifest schema, single-FD archive audit, symlink/traversal rejection, AST guard check) |
+| **Native Linux Kernel Security Suite** | `bash scripts/deploy/tests/run_linux_validation.sh` | **8 passed, 0 failed** on Ubuntu 24.04 WSL2 ext4 (`O_NOFOLLOW`, `flock`, atomic `os.link`, `fsync`, symlink `mv -Tf`, tar fallback) |
+| **Bash Deployment & Rollback E2E** | `uv run python scripts/deploy/tests/test_bash_integration.py` | **11 passed, 0 failed** (full staging, failure recovery, and drop-in rollback verification in isolated temp dirs) |
+| **PowerShell Wrapper & Lifecycle Checks** | `powershell -File scripts/deploy/tests/test_powershell_wrappers.ps1` | **10 passed, 0 failed** + clean PS 5.1 AST parse on `hpc_aws_control.ps1` and `bash -n` on all 8 `.sh` scripts |
+| **Live AWS EC2 + Worker E2E Suite** | `uv run python scripts/deploy/tests/run_live_e2e.py --base-url http://<EC2_IP>` | **PASSED live on AWS** (`sequential 1P×1T`, `openmp 1P×2T`, `mpi 2P×1T`, `hybrid 2P×2T`, corrupt PNG HTTP `400`, downloads, history, `15 s` worker-offline TTL fallback) |
+
+See [docs/deployment/FINAL_TEST_SUMMARY.md](docs/deployment/FINAL_TEST_SUMMARY.md) for the consolidated verification matrix.
 
 ---
 
 ## 7. Benchmark Results & Limitations Summary
 
+### 7.1 Local Reproducible Batch Benchmark (`1280×720`, 4 Images, CPU-Only)
 The verified reproducible CPU benchmark dataset (`results/reproducible_n4/`, recorded 2026-12-01 on Windows 11 CPU-only, 4 synthetic 1280×720 pairs, **1 warmup + 3 timed runs** per configuration) shows:
 
 | Configuration | Workers ($P \times T$) | Median Wall (s) | Mean Wall (s) | Stdev (s) | Throughput (img/s) | Speedup vs. Seq | Efficiency |
@@ -213,22 +223,57 @@ The verified reproducible CPU benchmark dataset (`results/reproducible_n4/`, rec
 | `hybrid_P2_T4_N4` | $2 \times 4$ | 55.83 | 55.99 | 0.67 | 0.0716 | 1.547× | 19.3% |
 | `hybrid_P4_T2_N4` | $4 \times 2$ | **39.52** | **39.60** | 0.42 | **0.1012** | **2.186×** | 27.3% |
 
-**Key limitations and observations (see [docs/benchmarking.md](docs/benchmarking.md) for full analysis):**
-- **OpenMP-only speedup is bounded by Amdahl's Law:** C++ OpenMP kernels (`deblur_kernels`) accelerate from ~83.6 ms/img (1T) to ~33.6 ms/img (4T), but PyTorch CPU NAFNet inference (~19.4 s/img) dominates >99.5% of runtime.
+### 7.2 Live AWS EC2 + Remote Windows Worker E2E Measurements (`256×256` Single Image)
+Verified live on 2026-12-02 across AWS `ap-southeast-2` (`t3.small` hub at `0.1–0.2%` CPU / `49 MB` API RAM) and the remote Windows 11 compute worker (`MS-MPI 10.1` + C++ OpenMP `deblur_kernels`, CPU-only):
+
+| Mode | Ranks × Threads | Preproc (ms) | Inference (ms) | Total Compute (ms) | MPI Comm (ms) | Net DL (ms) | Worker Wall (s) | Client E2E (s) | Peak RSS (MB) | PSNR (dB) | SSIM |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Sequential** | $1 \times 1$ | 7.98 | 1222.29 | 1235.45 | 0.00 | 3693.14 | 5.53 | 11.745 | 350.8 | 14.09 | 0.1396 |
+| **OpenMP** | $1 \times 2$ | 1.02 | 1144.12 | 1149.49 | 0.00 | 3718.55 | 4.89 | 11.755 | 361.5 | 14.09 | 0.1396 |
+| **MPI** | $2 \times 1$ | 3.07 | 1088.59 | 1099.50 | 6.27 | 3839.23 | 12.34 | 20.418 | 680.9 | 14.08 | 0.1398 |
+| **Hybrid** | $2 \times 2$ | 2.30 | 1045.96 | **1052.70** | 6.47 | 3869.68 | 11.85 | 20.237 | 680.6 | 14.08 | 0.1398 |
+
+*(Note: Live cloud E2E runs measure a single `256×256` image over WAN transfer `~5.5–5.7 s` round-trip plus per-job `mpiexec` cold process startup `~7.0 s` for MPI/Hybrid; see [docs/deployment/HPC_PERFORMANCE_RESULTS.md](docs/deployment/HPC_PERFORMANCE_RESULTS.md) for the full breakdown.)*
+
+### 7.3 Key Limitations & Observations
+See [docs/benchmarking.md](docs/benchmarking.md) for full analysis:
+- **OpenMP-only speedup is bounded by Amdahl's Law:** C++ OpenMP kernels (`deblur_kernels`) accelerate from ~83.6 ms/img (1T) to ~33.6 ms/img (4T), but PyTorch CPU NAFNet inference (~19.4 s/img at 1280×720) dominates >99.5% of runtime.
 - **CPU memory-bandwidth saturation:** Scaling from 1 to 4 MPI ranks raises per-image rank inference latency from ~19.4 s to ~29.5 s, yielding 2.18× end-to-end speedup (54.6% efficiency) instead of 4.0×.
-- **Single-image MPI startup overhead:** In single-image cloud jobs (`src/worker/mpi_runner.py`), spawning $P$ ranks loads PyTorch + NAFNet in each process (~10s startup), making single-image wall time slower than in-process sequential even when post-barrier compute is faster.
-- **Strip-parallel numerical delta:** Horizontal strip decomposition with a 64 px halo produces slight boundary differences vs. full-frame inference (MAE 0.313–0.407 px at 512×512) due to NAFNet's global `LayerNorm2d` / `AdaptiveAvgPool2d` channel attention statistics.
+- **Single-image MPI startup overhead:** In single-image cloud jobs (`src/worker/mpi_runner.py`), spawning $P$ ranks loads PyTorch + NAFNet in each process (~7–10 s startup), making single-image wall time slower than in-process sequential even when post-barrier compute is faster (`1052.70 ms` vs. `1235.45 ms`).
+- **Strip-parallel numerical delta:** Horizontal strip decomposition with a 64 px halo produces slight boundary differences vs. full-frame inference (MAE 0.313–0.407 px at 512×512; ~0.01 dB PSNR delta at 256×256) due to NAFNet's global `LayerNorm2d` / `AdaptiveAvgPool2d` channel attention statistics.
 - **Separate historical vs. missing runs:** Earlier exploratory single-run results (`results/`, `warmup_runs=0, timed_runs=1`) included a Windows RTX 3050 GPU run (13.71 s wall, 3.49 s core compute). The Phase 4 reproducible dataset (`results/reproducible_n4/`) is **CPU-only on Windows**; Linux validation (`results/linux_validation/benchmark_results.csv`) only covers partial configurations up to `hybrid` 2P×2T.
 
 ---
 
-## 8. AWS Deployment Architecture & Current Validation Status
+## 8. AWS Deployment Architecture, Lifecycle Control & Verification Status
 
-- **Live EC2 Control Hub (`13.238.195.73`):** Bare-metal Ubuntu host running Nginx (`scripts/nginx-baremetal.conf`) reverse-proxying `/api/`, `/outputs/`, and `/results/` to `systemd` service `cloud-hpc-deblur.service` (`uvicorn src.api.app:app --workers 1`) while serving the React SPA from `/var/www/cloud-hpc-deblur`.
-- **Verified AWS OpenMP Workflow (November 25):** Live `/api/jobs` records confirmed cloud job submission, remote worker image/reference download, C++ OpenMP preprocessing + NAFNet inference (1 and 2 threads), PSNR/SSIM evaluation, and restored image upload to EC2.
-- **Current Phase 1–5 Status (Local Only — Not Yet Deployed to AWS):**
-  - Worker heartbeats (`/api/jobs/worker/heartbeat`), separated `api_hub` / `worker` telemetry (`/api/system`), offline-worker alerts, and multi-rank `mpi` / `hybrid` remote dispatch (`src/worker/mpi_runner.py`) have been validated **locally** via `tests/test_worker_e2e.py`, `tests/test_mpi_subprocess.py`, and headless Edge browser E2E.
-  - **EC2 has NOT been updated** with the Phase 1–5 backend, frontend bundle, or worker changes yet. Do not treat the November 25 EC2 logs as evidence of live AWS MPI/Hybrid execution.
+### 8.1 Production Architecture & Verified Deployment
+- **AWS EC2 Control Hub (`t3.small`, Ubuntu 24.04.5 LTS, `ap-southeast-2`):** Nginx reverse-proxies `/api/`, `/outputs/`, and `/results/` to `systemd` service `cloud-hpc-deblur.service` (`uvicorn src.api.app:app --host 127.0.0.1 --port 8000 --workers 1`, `HPC_WORKER_MODE=1`) while serving the React SPA from `/var/www/cloud-hpc-deblur`.
+- **Verified Production Release (`deploy_20261202_164138`, `DEPLOYMENT_STATUS=VERIFIED`):**
+  - Deployed using the hardened workflow in [`scripts/deploy/deploy_phase7_3_1.ps1`](scripts/deploy/deploy_phase7_3_1.ps1) with non-executable `0600` JSON manifests, single-FD archive auditing (`O_CREAT|O_EXCL|O_NOFOLLOW`), atomic no-clobber backups + SHA-256 tree fingerprints, fail-closed `systemd` drop-in management, and Layer 1–5 live verification (`<1 s` uvicorn restart, `NRestarts=0`, `49 MB` API RSS, zero PyTorch/MPI/OpenMP installed on EC2).
+  - End-to-end verified live on AWS across all four compute modes (**Sequential**, **OpenMP**, **MPI 2P**, **Hybrid 2P×2T**), corrupt-upload rejection (`HTTP 400`), restored PNG downloads, job history persistence, and `15 s` worker-offline TTL fallback (`remote_worker` → `api_hub_only`).
+  - Verified rollback backups and reversible `.prev_*` swap directories remain preserved on the instance EBS volume; standalone rollback is provided by [`scripts/deploy/rollback_phase7_3_1.ps1`](scripts/deploy/rollback_phase7_3_1.ps1) (see [docs/deployment/ROLLBACK_RUNBOOK.md](docs/deployment/ROLLBACK_RUNBOOK.md)).
+
+### 8.2 On-Demand AWS Lifecycle Control (`up` / `down` / `status`)
+To prevent unnecessary AWS charges between sessions, the project EC2 instance is kept **`stopped`** (`$0.00/hr` compute) when not in active use and managed via [`scripts/deploy/hpc_aws_control.ps1`](scripts/deploy/hpc_aws_control.ps1) (Windows PowerShell 5.1) or [`scripts/deploy/hpc_aws_control.sh`](scripts/deploy/hpc_aws_control.sh) (Bash / WSL2 / Linux):
+
+```powershell
+# Start EC2, authorize current workstation /32 SSH rule, verify Nginx + FastAPI, and print worker launch command
+& .\scripts\deploy\hpc_aws_control.ps1 up
+
+# Gracefully stop FastAPI + Nginx + EC2 instance and run AWS charge & active-resource audit
+& .\scripts\deploy\hpc_aws_control.ps1 down
+
+# Read-only status and AWS billing hygiene audit (EC2, EIPs, NAT, ALB/NLB, RDS, MTD Cost Explorer)
+& .\scripts\deploy\hpc_aws_control.ps1 status
+```
+*(Equivalent Bash usage: `bash scripts/deploy/hpc_aws_control.sh up | down | status`.)*
+
+### 8.3 Security Status & Known Follow-Ups
+- **Resolved in Deployment Hardening:** Eliminated shell-sourced manifests, unquoted heredocs, blind `rm -rf`, tar-slip/symlink/hardlink extraction attacks, SSH option injection, and unsafe drop-in deletion (see [docs/deployment/FINAL_SECURITY_STATUS.md](docs/deployment/FINAL_SECURITY_STATUS.md)).
+- **Tracked Future Hardening (Before Long-Term Public Exposure):** Add HTTPS (TLS) + Bearer-token authentication on `/api/jobs/worker/*` and restrict CORS `allow_origins` in `src/api/app.py` (see [docs/deployment/WORKER_SECURITY_REVIEW.md](docs/deployment/WORKER_SECURITY_REVIEW.md)).
+
+Full handover reports, security audit findings, and runbooks are located in [`docs/deployment/`](docs/deployment/) (starting with [FINAL_DEPLOYMENT_REPORT.md](docs/deployment/FINAL_DEPLOYMENT_REPORT.md) and [OPERATIONS_RUNBOOK.md](docs/deployment/OPERATIONS_RUNBOOK.md)).
 
 ---
 
@@ -238,6 +283,7 @@ The verified reproducible CPU benchmark dataset (`results/reproducible_n4/`, rec
 Cloud-HPC-Image-Deblurring/
 ├── README.md
 ├── PROJECT_SPEC.md
+├── .gitattributes            # Enforces LF line endings for *.sh scripts across OSes
 ├── pyproject.toml / uv.lock
 ├── requirements.txt / requirements-linux.txt
 ├── CMakeLists.txt / deblur_kernels.cp312-win_amd64.pyd
@@ -245,7 +291,7 @@ Cloud-HPC-Image-Deblurring/
 ├── cpp/                      # C++17 OpenMP image/metric kernels & pybind11 bindings
 ├── src/
 │   ├── main.py               # Batch CLI orchestrator (sequential, openmp, mpi, hybrid)
-│   ├── api/                  # Lightweight FastAPI Hub (app, schemas, job_manager, system_info, routes/)
+│   ├── api/                  # Lightweight FastAPI Hub (app, dependencies, schemas, job_manager, system_info, routes/)
 │   ├── worker/               # Remote compute daemon (client.py) & MPI strip runner (mpi_runner.py)
 │   ├── mpi/                  # WorkloadDistributor, DynamicScheduler, ResultAggregator
 │   ├── inference/            # NAFNet model, checkpoint loader, DeblurInferenceEngine
@@ -253,7 +299,14 @@ Cloud-HPC-Image-Deblurring/
 │   ├── benchmarking/         # Subprocess benchmark matrix, timers, plots, CSV report
 │   └── utils/                # Config & rank-aware logging
 ├── frontend/                 # React + TypeScript + Vite + Tailwind web dashboard
-├── scripts/                  # Check/build/run/EC2 systemd & Nginx scripts, e2e_browser_test.mjs
+├── scripts/
+│   ├── deploy/               # Hardened deployment/rollback pipeline, AWS lifecycle scripts & test suites
+│   │   ├── deploy_phase7_3_1.ps1 / rollback_phase7_3_1.ps1
+│   │   ├── hpc_aws_control.ps1 / hpc_aws_control.sh
+│   │   ├── bash/             # 00_preflight.sh .. 05_rollback.sh
+│   │   ├── lib/              # deploy_helper.py (manifest, archive, systemd & AST validator)
+│   │   └── tests/            # Unit, native Linux, Bash integration, PS wrapper & live AWS E2E tests
+│   └── ...                   # Check/build/run/EC2 bootstrap scripts, e2e_browser_test.mjs
 ├── tests/                    # Pytest unit, API, MS-MPI subprocess, and live worker E2E tests
 ├── results/
 │   ├── reproducible_n4/      # Phase 4 verified CPU benchmark CSVs & metadata (1 warmup, 3 timed)
@@ -266,7 +319,8 @@ Cloud-HPC-Image-Deblurring/
     ├── architecture.md       # Detailed HPC & Cloud Hub/Worker architecture
     ├── benchmarking.md       # Verified Phase 4 benchmark methodology & analysis
     ├── installation.md       # Windows setup guide
-    └── troubleshooting.md    # Common MS-MPI & OpenMP issues
+    ├── troubleshooting.md    # Common MS-MPI & OpenMP issues
+    └── deployment/           # Security audit, Linux validation, runbooks & final AWS handover reports
 ```
 
 ---
