@@ -6,11 +6,11 @@ set -euo pipefail
 #
 # Usage:
 #   ./hpc_aws_control.sh up      # Start EC2 instance, authorize current /32 SSH IP,
-#                                # ensure Nginx + API hub are running, verify endpoints
-#   ./hpc_aws_control.sh down    # Gracefully stop app services, stop EC2 instance,
-#                                # wait until stopped, audit AWS to confirm zero active
-#                                # compute instances or chargeable running services
-#   ./hpc_aws_control.sh status  # Read-only EC2 status + full AWS active-resource audit
+#                                # ensure Nginx + API hub are running, start local worker
+#                                # (set START_WORKER=0 to skip local worker), verify endpoints
+#   ./hpc_aws_control.sh down    # Stop local worker, gracefully stop EC2 app services,
+#                                # stop EC2 instance, wait until stopped, audit AWS charges
+#   ./hpc_aws_control.sh status  # Read-only worker + EC2 status + full AWS resource audit
 #
 # Requirements:
 #   - AWS CLI v2 configured with profile `madhulika` (override via AWS_PROFILE)
@@ -24,6 +24,13 @@ SECURITY_GROUP_ID="${SECURITY_GROUP_ID:-sg-0e0007f4cddb1a637}"
 SSH_USER="${SSH_USER:-ubuntu}"
 SSH_KEY_PATH="${SSH_KEY_PATH:-$HOME/hpc-deblur-key.pem}"
 AWS_BIN="${AWS_BIN:-$(command -v aws || true)}"
+START_WORKER="${START_WORKER:-1}"
+WORKER_DEVICE="${WORKER_DEVICE:-cpu}"
+POLL_INTERVAL="${POLL_INTERVAL:-2.0}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+WORKER_PID_FILE="${TMPDIR:-/tmp}/hpc_deblur_worker.pid"
+WORKER_LOG_FILE="${TMPDIR:-/tmp}/hpc_deblur_worker.log"
 
 if [ "$#" -ne 1 ]; then
     echo "Usage: $0 <up|down|status>" >&2
@@ -52,6 +59,59 @@ get_instance_public_ip() {
         --instance-ids "$INSTANCE_ID" \
         --query "Reservations[0].Instances[0].PublicIpAddress" \
         --output text | tr -d '\r'
+}
+
+stop_managed_worker() {
+    if [ -f "$WORKER_PID_FILE" ]; then
+        local wpid
+        wpid="$(tr -dc '0-9' < "$WORKER_PID_FILE" || true)"
+        if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then
+            local cmdline
+            cmdline="$(ps -p "$wpid" -o args= 2>/dev/null || true)"
+            if [[ "$cmdline" == *"src.worker.client"* ]]; then
+                echo "Stopping local HPC Compute Worker (PID $wpid)..."
+                kill "$wpid" 2>/dev/null || true
+            fi
+        fi
+        rm -f "$WORKER_PID_FILE"
+    fi
+}
+
+start_managed_worker() {
+    local api_base_url="$1"
+    stop_managed_worker
+    local py_bin=""
+    if [ -x "$REPO_ROOT/.venv/bin/python" ]; then
+        py_bin="$REPO_ROOT/.venv/bin/python"
+    elif [ -x "$REPO_ROOT/.venv/Scripts/python.exe" ]; then
+        py_bin="$REPO_ROOT/.venv/Scripts/python.exe"
+    elif command -v python3 >/dev/null 2>&1; then
+        py_bin="$(command -v python3)"
+    fi
+    if [ -z "$py_bin" ]; then
+        echo "WARN: Python executable not found; skipping local worker startup."
+        return 0
+    fi
+    echo "Starting local HPC Compute Worker against $api_base_url (device=$WORKER_DEVICE, poll=${POLL_INTERVAL}s)..."
+    (cd "$REPO_ROOT" && nohup "$py_bin" -m src.worker.client --api-url "$api_base_url" --poll-interval "$POLL_INTERVAL" --device "$WORKER_DEVICE" >"$WORKER_LOG_FILE" 2>&1 & echo $! >"$WORKER_PID_FILE")
+    local wpid online=0
+    wpid="$(tr -dc '0-9' < "$WORKER_PID_FILE" || true)"
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        sleep 2
+        if [ -n "$wpid" ] && ! kill -0 "$wpid" 2>/dev/null; then
+            echo "WARN: Local worker exited early. Check log: $WORKER_LOG_FILE"
+            return 0
+        fi
+        if curl -fsS --max-time 5 "${api_base_url}/api/system" 2>/dev/null | grep -q '"execution_source"[[:space:]]*:[[:space:]]*"remote_worker"'; then
+            online=1
+            break
+        fi
+    done
+    if [ "$online" -eq 1 ]; then
+        echo "[OK] Local HPC Compute Worker ONLINE (PID $wpid) -> execution_source=remote_worker"
+    else
+        echo "[INFO] Local HPC Compute Worker started (PID $wpid); heartbeat still initializing (log: $WORKER_LOG_FILE)"
+    fi
 }
 
 audit_aws_charges_and_active_resources() {
@@ -215,17 +275,26 @@ cmd_up() {
     echo -n "/api/health: "
     curl -fsS --max-time 10 "http://${pub_ip}/api/health"
     echo ""
+    if [ "$START_WORKER" = "1" ]; then
+        start_managed_worker "http://${pub_ip}"
+    fi
     echo -n "/api/system: "
     curl -fsS --max-time 10 "http://${pub_ip}/api/system"
     echo ""
     echo "Frontend UI: http://${pub_ip}/ (HTTP $(curl -s -o /dev/null -w '%{http_code}' "http://${pub_ip}/"))"
     echo ""
-    echo "Application is UP. Start your local Windows HPC Compute Worker with:"
-    echo "  uv run python -m src.worker.client --api-url http://${pub_ip} --poll-interval 2.0 --device cpu"
+    if [ "$START_WORKER" = "1" ]; then
+        echo "Application is UP. Local worker log: $WORKER_LOG_FILE"
+        echo "Run '$0 down' when finished to stop both the local worker and EC2."
+    else
+        echo "Application is UP (START_WORKER=0). Start your compute worker with:"
+        echo "  uv run python -m src.worker.client --api-url http://${pub_ip} --poll-interval ${POLL_INTERVAL} --device ${WORKER_DEVICE}"
+    fi
 }
 
 cmd_down() {
-    echo "=== Stopping application services and EC2 instance $INSTANCE_ID ($AWS_REGION) ==="
+    echo "=== Stopping local worker, application services, and EC2 instance $INSTANCE_ID ($AWS_REGION) ==="
+    stop_managed_worker
     local cur_state
     cur_state="$(get_instance_state)"
     echo "Current EC2 state: $cur_state"
@@ -236,7 +305,7 @@ cmd_down() {
         if [ -n "$pub_ip" ] && [ "$pub_ip" != "None" ] && [ -f "$SSH_KEY_PATH" ]; then
             echo "Gracefully stopping cloud-hpc-deblur.service and nginx on ${pub_ip}..."
             ssh -i "$SSH_KEY_PATH" -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 \
-                -- "${SSH_USER}@${pub_ip}" \
+                -o StrictHostKeyChecking=accept-new -- "${SSH_USER}@${pub_ip}" \
                 "sudo systemctl stop cloud-hpc-deblur.service nginx" || echo "WARN: Graceful SSH stop skipped; proceeding to EC2 stop."
         fi
         echo "Stopping EC2 instance $INSTANCE_ID..."
@@ -257,6 +326,18 @@ cmd_down() {
 }
 
 cmd_status() {
+    if [ -f "$WORKER_PID_FILE" ]; then
+        local wpid cmdline
+        wpid="$(tr -dc '0-9' < "$WORKER_PID_FILE" || true)"
+        cmdline="$( [ -n "$wpid" ] && ps -p "$wpid" -o args= 2>/dev/null || true )"
+        if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null && [[ "$cmdline" == *"src.worker.client"* ]]; then
+            echo "Local HPC Compute Worker: RUNNING (PID $wpid, log=$WORKER_LOG_FILE)"
+        else
+            echo "Local HPC Compute Worker: STOPPED"
+        fi
+    else
+        echo "Local HPC Compute Worker: STOPPED"
+    fi
     local cur_state pub_ip
     cur_state="$(get_instance_state)"
     pub_ip="$(get_instance_public_ip)"

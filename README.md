@@ -258,16 +258,19 @@ See [docs/benchmarking.md](docs/benchmarking.md) for full analysis:
 To prevent unnecessary AWS charges between sessions, the project EC2 instance is kept **`stopped`** (`$0.00/hr` compute) when not in active use and managed via [`scripts/deploy/hpc_aws_control.ps1`](scripts/deploy/hpc_aws_control.ps1) (Windows PowerShell 5.1) or [`scripts/deploy/hpc_aws_control.sh`](scripts/deploy/hpc_aws_control.sh) (Bash / WSL2 / Linux):
 
 ```powershell
-# Start EC2, authorize current workstation /32 SSH rule, verify Nginx + FastAPI, and print worker launch command
+# Start EC2, authorize current workstation /32 SSH rule, verify Nginx + FastAPI, and start the local HPC worker
 & .\scripts\deploy\hpc_aws_control.ps1 up
 
-# Gracefully stop FastAPI + Nginx + EC2 instance and run AWS charge & active-resource audit
+# Optional: start EC2 hub only without launching the local compute worker
+& .\scripts\deploy\hpc_aws_control.ps1 up -NoWorker
+
+# Stop local HPC worker, gracefully stop FastAPI + Nginx + EC2, and run AWS charge & active-resource audit
 & .\scripts\deploy\hpc_aws_control.ps1 down
 
-# Read-only status and AWS billing hygiene audit (EC2, EIPs, NAT, ALB/NLB, RDS, MTD Cost Explorer)
+# Read-only local worker, EC2 status, and AWS billing hygiene audit (EC2, EIPs, NAT, ALB/NLB, RDS, MTD Cost Explorer)
 & .\scripts\deploy\hpc_aws_control.ps1 status
 ```
-*(Equivalent Bash usage: `bash scripts/deploy/hpc_aws_control.sh up | down | status`.)*
+*(Equivalent Bash usage: `bash scripts/deploy/hpc_aws_control.sh up | down | status`; set `START_WORKER=0` to skip auto-starting the local worker.)*
 
 ### 8.3 Security Status & Known Follow-Ups
 - **Resolved in Deployment Hardening:** Eliminated shell-sourced manifests, unquoted heredocs, blind `rm -rf`, tar-slip/symlink/hardlink extraction attacks, SSH option injection, and unsafe drop-in deletion (see [docs/deployment/FINAL_SECURITY_STATUS.md](docs/deployment/FINAL_SECURITY_STATUS.md)).

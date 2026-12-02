@@ -20,23 +20,19 @@ What `up` does:
 1. Starts EC2 instance `i-0fab9342ccfbb34c2` and waits for `instance-running` + `instance-status-ok`.
 2. Retrieves the current public IP (note: without an Elastic IP, AWS assigns a new ephemeral public IP each time a stopped instance starts!).
 3. Authorizes your workstation's current `/32` IP for SSH port 22 on `sg-0e0007f4cddb1a637`.
-4. Verifies `cloud-hpc-deblur.service` and `nginx` are active (starting them if needed) and verifies `/api/health`, `/api/system`, and `/`.
-5. Prints the exact command to launch your local Windows HPC Compute Worker against the live EC2 URL:
-   ```powershell
-   uv run python -m src.worker.client --api-url http://<EC2_PUBLIC_IP> --poll-interval 2.0 --device cpu
-   ```
+4. Verifies `cloud-hpc-deblur.service` and `nginx` are active (starting them if needed) and verifies `/api/health` and `/`.
+5. Automatically starts your local Windows HPC Compute Worker (`src.worker.client`) in the background pointing at `http://<EC2_PUBLIC_IP>`, saves its PID in `%TEMP%\hpc_deblur_worker.pid`, and waits until `/api/system` confirms `execution_source: "remote_worker"`. (Pass `-NoWorker` in PowerShell or `START_WORKER=0` in Bash to skip automatic worker startup.)
 
 ---
 
 ## 2. Stopping the Application & Verifying Zero Active Charges (`down`)
 
-1. Stop your local Windows worker (`Ctrl+C`).
-2. Run:
+1. Run:
    ```powershell
    & '<REPO_ROOT>\scripts\deploy\hpc_aws_control.ps1' down
    ```
-   (Or `bash .../hpc_aws_control.sh down`.)
-3. Confirm the built-in AWS audit output reports:
+   (Or `bash .../hpc_aws_control.sh down` — automatically stops the managed local compute worker, gracefully stops `cloud-hpc-deblur.service` and `nginx`, stops EC2, and runs the AWS charge audit.)
+2. Confirm the built-in AWS audit output reports:
    - `[OK] Running/Pending EC2 instances: NONE (0 compute charges accruing)`
    - `[OK] Elastic IPs: NONE`
    - `[OK] Active NAT Gateways: NONE`
