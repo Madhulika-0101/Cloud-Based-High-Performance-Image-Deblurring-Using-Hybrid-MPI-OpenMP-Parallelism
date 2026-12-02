@@ -48,71 +48,228 @@ export function DashboardPage() {
       </div>
 
       {/* System telemetry row */}
-      <div>
-        <div className="flex items-center gap-2 mb-3">
+      <div className="space-y-4">
+        <div className="flex items-center gap-2 flex-wrap">
           <span className="text-hpc-text text-sm font-semibold">Live System Telemetry</span>
           <Badge label="Live" variant="accent" />
+          {sysInfo?.worker?.online || sysInfo?.hpc.worker_online ? (
+            <Badge
+              label={`Worker Online${(sysInfo.worker?.hostname ?? sysInfo.hpc.worker_hostname) ? ` · ${sysInfo.worker?.hostname ?? sysInfo.hpc.worker_hostname}` : ''}`}
+              variant="success"
+            />
+          ) : (
+            <Badge label="Worker Offline" variant="warning" />
+          )}
         </div>
+        {sysInfo && !(sysInfo.worker?.online ?? sysInfo.hpc.worker_online) && sysInfo.hpc.execution_source === 'api_hub_only' && (
+          <div
+            role="alert"
+            className="bg-hpc-warning/10 border border-hpc-warning/40 rounded-lg p-3 text-xs text-hpc-warning"
+          >
+            <strong>Compute Worker Offline:</strong> No remote HPC worker heartbeat is active. Submitted jobs will
+            remain queued on the API hub until the compute worker connects.
+          </div>
+        )}
         {sysLoading ? (
           <div className="text-hpc-textMuted text-sm">Loading system info…</div>
         ) : sysInfo ? (
-          <div className="space-y-4">
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-              <StatTile
-                label="CPU"
-                value={`${sysInfo.cpu.current_usage_percent.toFixed(1)}%`}
-                sub={sysInfo.cpu.model.slice(0, 32)}
-              />
-              <StatTile
-                label="Cores"
-                value={`${sysInfo.cpu.physical_cores}P / ${sysInfo.cpu.logical_cores}L`}
-                sub="Physical / Logical"
-              />
-              <StatTile
-                label="RAM Used"
-                value={`${sysInfo.memory.used_percent.toFixed(1)}%`}
-                sub={`${(sysInfo.memory.total_gb - sysInfo.memory.available_gb).toFixed(1)} / ${sysInfo.memory.total_gb.toFixed(1)} GB`}
-              />
-              <StatTile
-                label="GPU"
-                value={sysInfo.gpu.available ? (sysInfo.gpu.device_name ?? 'Available') : 'Not Available'}
-                sub={
-                  sysInfo.gpu.available && sysInfo.gpu.total_vram_mb
-                    ? `${(sysInfo.gpu.total_vram_mb / 1024).toFixed(1)} GB VRAM`
-                    : 'CPU inference mode'
-                }
-              />
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <ProgressBar label="CPU Usage" value={sysInfo.cpu.current_usage_percent} />
-              <ProgressBar
-                label="RAM Usage"
-                value={sysInfo.memory.used_percent}
-                color={sysInfo.memory.used_percent > 85 ? 'bg-hpc-danger' : 'bg-hpc-accent'}
-              />
-            </div>
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-              <StatTile
-                label="OpenMP"
-                value={sysInfo.hpc.openmp_supported ? `✓ ${sysInfo.hpc.max_openmp_threads}T` : '✗ N/A'}
-                sub="Max threads"
-              />
-              <StatTile
-                label="MPI"
-                value={sysInfo.hpc.mpi_supported ? '✓ Available' : '✗ N/A'}
-                sub={sysInfo.hpc.mpi_vendor}
-              />
-              <StatTile
-                label="C++ Extension"
-                value={sysInfo.hpc.cpp_extension_loaded ? '✓ Loaded' : '✗ Missing'}
-                sub="deblur_kernels.pyd"
-              />
-              <StatTile
-                label="NAFNet Model"
-                value={sysInfo.hpc.model_checkpoint_available ? '✓ Ready' : '✗ Missing'}
-                sub="GoPro width32"
-              />
-            </div>
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+            {/* EC2 API Hub Card */}
+            <Card title="EC2 API Host (Control & Storage Hub)">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div className="text-xs text-hpc-textMuted">
+                    Host: <span className="font-mono text-hpc-text">{sysInfo.api_hub?.hostname ?? 'API Host'}</span>
+                    {' · '}
+                    <span>{sysInfo.api_hub?.os_name ?? sysInfo.os_name}</span>
+                  </div>
+                  <Badge
+                    label={`API: ${sysInfo.api_hub?.api_status ?? health?.status ?? 'healthy'}`}
+                    variant="success"
+                  />
+                </div>
+                {(() => {
+                  const hubCpu = sysInfo.api_hub?.cpu ?? sysInfo.cpu
+                  const hubMem = sysInfo.api_hub?.memory ?? sysInfo.memory
+                  const hubDisk = sysInfo.api_hub?.disk ?? sysInfo.disk
+                  const hubOmp = sysInfo.api_hub?.openmp_supported ?? (sysInfo.hpc.execution_source === 'local_host' ? sysInfo.hpc.openmp_supported : false)
+                  const hubMpi = sysInfo.api_hub?.mpi_supported ?? (sysInfo.hpc.execution_source === 'local_host' ? sysInfo.hpc.mpi_supported : false)
+                  const hubCpp = sysInfo.api_hub?.cpp_extension_loaded ?? (sysInfo.hpc.execution_source === 'local_host' ? sysInfo.hpc.cpp_extension_loaded : false)
+                  const hubCuda = sysInfo.api_hub?.cuda_available ?? sysInfo.gpu.available
+                  return (
+                    <>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                        <StatTile
+                          label="API Host CPU"
+                          value={`${hubCpu.current_usage_percent.toFixed(1)}%`}
+                          sub={`${hubCpu.physical_cores}P / ${hubCpu.logical_cores}L · ${hubCpu.model.slice(0, 24)}`}
+                        />
+                        <StatTile
+                          label="API Host RAM"
+                          value={`${hubMem.used_percent.toFixed(1)}%`}
+                          sub={`${(hubMem.total_gb - hubMem.available_gb).toFixed(2)} / ${hubMem.total_gb.toFixed(2)} GB`}
+                        />
+                        <StatTile
+                          label="API Host Disk"
+                          value={hubDisk ? `${hubDisk.used_percent.toFixed(1)}%` : 'N/A'}
+                          sub={hubDisk ? `${hubDisk.free_gb.toFixed(1)} GB free / ${hubDisk.total_gb.toFixed(1)} GB` : 'Disk telemetry unavailable'}
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <ProgressBar label="API Host CPU Usage" value={hubCpu.current_usage_percent} />
+                        <ProgressBar
+                          label="API Host RAM Usage"
+                          value={hubMem.used_percent}
+                          color={hubMem.used_percent > 85 ? 'bg-hpc-danger' : 'bg-hpc-accent'}
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                        <div className="bg-hpc-panel border border-hpc-border rounded p-2">
+                          <div className="text-hpc-textMuted">OpenMP</div>
+                          <div className="text-hpc-text font-mono font-semibold">{hubOmp ? 'Available' : 'Not on API hub'}</div>
+                        </div>
+                        <div className="bg-hpc-panel border border-hpc-border rounded p-2">
+                          <div className="text-hpc-textMuted">MPI</div>
+                          <div className="text-hpc-text font-mono font-semibold">{hubMpi ? 'Available' : 'Not on API hub'}</div>
+                        </div>
+                        <div className="bg-hpc-panel border border-hpc-border rounded p-2">
+                          <div className="text-hpc-textMuted">C++ Extension</div>
+                          <div className="text-hpc-text font-mono font-semibold">{hubCpp ? 'Loaded' : 'Not on API hub'}</div>
+                        </div>
+                        <div className="bg-hpc-panel border border-hpc-border rounded p-2">
+                          <div className="text-hpc-textMuted">CUDA GPU</div>
+                          <div className="text-hpc-text font-mono font-semibold">{hubCuda ? 'Available' : 'Not on API hub'}</div>
+                        </div>
+                      </div>
+                      <p className="text-hpc-textMuted text-xs">
+                        {sysInfo.api_hub?.note ?? 'EC2 API hub handles HTTP requests, job persistence, and result storage.'}
+                      </p>
+                    </>
+                  )
+                })()}
+              </div>
+            </Card>
+
+            {/* Connected WSL2 Compute Worker Card */}
+            <Card title="Connected Compute Worker (WSL2 / HPC Node)">
+              {(() => {
+                const w = sysInfo.worker
+                const wOnline = w?.online ?? sysInfo.hpc.worker_online ?? false
+                const lastHbText = w?.last_heartbeat_at
+                  ? `${w.last_heartbeat_age_s !== null && w.last_heartbeat_age_s !== undefined ? `${w.last_heartbeat_age_s.toFixed(1)}s ago` : ''} (${formatDate(w.last_heartbeat_at)})`
+                  : 'No heartbeat received yet'
+                return (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <div className="text-xs text-hpc-textMuted">
+                        Worker: <span className="font-mono text-hpc-text">{w?.hostname ?? sysInfo.hpc.worker_hostname ?? 'Not connected'}</span>
+                        {w?.os_name ? ` · ${w.os_name}` : ''}
+                      </div>
+                      <Badge
+                        label={wOnline ? 'Online' : 'Offline'}
+                        variant={wOnline ? 'success' : 'warning'}
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                      <StatTile
+                        label="Last Heartbeat"
+                        value={wOnline ? (w?.last_heartbeat_age_s !== null && w?.last_heartbeat_age_s !== undefined ? `${w.last_heartbeat_age_s.toFixed(1)}s ago` : 'Active') : 'Offline'}
+                        sub={lastHbText}
+                      />
+                      <StatTile
+                        label="Device Type"
+                        value={w?.device_type ?? (wOnline ? 'CPU' : 'Unavailable')}
+                        sub={wOnline ? 'Active worker target' : 'Worker offline'}
+                      />
+                      <StatTile
+                        label="Worker CUDA"
+                        value={
+                          wOnline
+                            ? (w?.gpu?.available ? (w.gpu.device_name ?? 'Available') : 'Unavailable')
+                            : 'Unavailable'
+                        }
+                        sub={
+                          wOnline
+                            ? (w?.gpu?.available && w.gpu.total_vram_mb
+                              ? `${(w.gpu.total_vram_mb / 1024).toFixed(1)} GB VRAM · CUDA ${w.gpu.cuda_version ?? ''}`
+                              : 'No CUDA GPU detected on worker')
+                            : 'Worker offline — GPU status unknown'
+                        }
+                      />
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <StatTile
+                        label="Worker CPU"
+                        value={
+                          wOnline && w?.cpu
+                            ? `${w.cpu.current_usage_percent.toFixed(1)}% · ${w.cpu.physical_cores}P/${w.cpu.logical_cores}L`
+                            : 'Unavailable'
+                        }
+                        sub={
+                          wOnline && w?.cpu
+                            ? w.cpu.model
+                            : 'Worker offline — connect WSL2 worker to report CPU'
+                        }
+                      />
+                      <StatTile
+                        label="Worker RAM"
+                        value={
+                          wOnline && w?.memory
+                            ? `${w.memory.used_percent.toFixed(1)}%`
+                            : 'Unavailable'
+                        }
+                        sub={
+                          wOnline && w?.memory
+                            ? `${(w.memory.total_gb - w.memory.available_gb).toFixed(1)} / ${w.memory.total_gb.toFixed(1)} GB`
+                            : 'Worker offline — connect WSL2 worker to report memory'
+                        }
+                      />
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                      <StatTile
+                        label="OpenMP"
+                        value={
+                          wOnline
+                            ? (w?.openmp_supported ? `✓ ${w.max_openmp_threads ?? '?'}T` : '✗ Unavailable')
+                            : '✗ Offline'
+                        }
+                        sub={wOnline ? (sysInfo.hpc.openmp_note ?? 'Worker OpenMP runtime') : 'Requires online worker'}
+                      />
+                      <StatTile
+                        label="MPI"
+                        value={
+                          wOnline
+                            ? (w?.mpi_supported ? '✓ Available' : '✗ Unavailable')
+                            : '✗ Offline'
+                        }
+                        sub={wOnline ? (w?.mpi_vendor ?? sysInfo.hpc.mpi_note ?? 'MPI runtime') : 'Requires online worker'}
+                      />
+                      <StatTile
+                        label="C++ Extension"
+                        value={
+                          wOnline
+                            ? (w?.cpp_extension_loaded ? '✓ Loaded' : '✗ Missing')
+                            : '✗ Offline'
+                        }
+                        sub={wOnline ? (sysInfo.hpc.cpp_extension_note ?? 'deblur_kernels') : 'Requires online worker'}
+                      />
+                      <StatTile
+                        label="NAFNet Model"
+                        value={
+                          wOnline
+                            ? (w?.model_checkpoint_available ? '✓ Ready' : '✗ Missing')
+                            : '✗ Offline'
+                        }
+                        sub={wOnline ? (sysInfo.hpc.model_checkpoint_note ?? 'GoPro width32') : 'Stored on worker'}
+                      />
+                    </div>
+                    <p className="text-hpc-textMuted text-xs">
+                      {w?.note ?? 'Connect WSL2 compute worker to execute jobs.'}
+                    </p>
+                  </div>
+                )
+              })()}
+            </Card>
           </div>
         ) : (
           <div className="text-hpc-danger text-sm">Could not load system telemetry.</div>

@@ -4,14 +4,9 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends
 from src.api.schemas import HealthResponse
 from src.api.job_manager import HPCJobManager
+from src.api.dependencies import get_job_manager
 
 router = APIRouter(prefix="/health", tags=["Health"])
-
-
-def get_job_manager() -> HPCJobManager:
-    # Helper dependency; overridden by app state
-    from src.api.app import app
-    return app.state.job_manager
 
 
 @router.get("", response_model=HealthResponse)

@@ -101,7 +101,7 @@ def build_config_matrix(image_limits: List[int], include_gpu: bool = True) -> Li
 # ---------------------------------------------------------------------------
 # Subprocess launchers
 # ---------------------------------------------------------------------------
-def build_command(cfg: BenchmarkConfig, checkpoint: str, dataset: str) -> List[str]:
+def build_command(cfg: BenchmarkConfig, checkpoint: str, dataset: str, output_dir: Path = RESULTS_DIR) -> List[str]:
     """
     Build the exact command list to run one configuration.
 
@@ -116,7 +116,7 @@ def build_command(cfg: BenchmarkConfig, checkpoint: str, dataset: str) -> List[s
         "--checkpoint", checkpoint,
         "--dataset", dataset,
         "--device", cfg.device,
-        "--output_dir", str(RESULTS_DIR),
+        "--output_dir", str(output_dir),
         # Don't save images during benchmarking — reduces I/O noise
     ]
 
@@ -161,12 +161,13 @@ def run_once(cmd: List[str], cwd: Path, env: dict) -> Tuple[float, bool, str]:
 
 
 def run_configuration(cfg: BenchmarkConfig, checkpoint: str, dataset: str,
-                      warmup_runs: int = 1, timed_runs: int = 2) -> Dict:
+                      warmup_runs: int = 1, timed_runs: int = 2,
+                      output_dir: Path = RESULTS_DIR) -> Dict:
     """
     Run one BenchmarkConfig warmup_runs + timed_runs times, discard warmups,
     and return a dict with timing statistics.
     """
-    cmd = build_command(cfg, checkpoint, dataset)
+    cmd = build_command(cfg, checkpoint, dataset, output_dir=output_dir)
     env = {**os.environ, "PYTHONPATH": str(PROJECT_ROOT)}
 
     log.info("=" * 70)
@@ -527,7 +528,8 @@ def main():
     for idx, cfg in enumerate(configs, 1):
         log.info("[%d/%d] Running: %s", idx, total, cfg.label)
         result = run_configuration(cfg, args.checkpoint, args.dataset,
-                                   warmup_runs=args.warmup_runs, timed_runs=args.timed_runs)
+                                   warmup_runs=args.warmup_runs, timed_runs=args.timed_runs,
+                                   output_dir=out_dir)
         all_results.append(result)
         append_result(result, csv_path)
         log.info(

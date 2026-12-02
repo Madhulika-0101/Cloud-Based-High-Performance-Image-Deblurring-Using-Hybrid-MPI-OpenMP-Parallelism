@@ -1,5 +1,5 @@
 import { useState, useRef, useCallback, useEffect } from 'react'
-import { Upload, X, ChevronDown } from 'lucide-react'
+import { Upload, X, ChevronDown, AlertTriangle } from 'lucide-react'
 import { submitJob, getJobResult, getRestoredImageUrl, getBlurredImageUrl, getDownloadUrl, resolveAssetUrl, ApiError } from '../services/api'
 import { useJobPoller, useSystemInfo } from '../hooks/useApi'
 import { Card } from '../components/Card'
@@ -20,7 +20,7 @@ function stageProgress(stage: JobStage): number {
 }
 
 export function DeblurPage() {
-  const { sysInfo } = useSystemInfo(60_000)
+  const { sysInfo } = useSystemInfo(15_000)
 
   // ── File state ────────────────────────────────────────────────────────────
   const [blurFile, setBlurFile] = useState<File | null>(null)
@@ -115,8 +115,44 @@ export function DeblurPage() {
     setSliderPos(Math.round((x / rect.width) * 100))
   }, [])
 
-  const maxCores = sysInfo?.cpu.logical_cores ?? 16
-  const cudaAvailable = sysInfo?.gpu.available ?? false
+  const workerOnline = sysInfo?.worker?.online ?? sysInfo?.hpc.worker_online ?? false
+  const isHubOnly = sysInfo?.hpc.execution_source === 'api_hub_only'
+  const isWorkerOfflineInHubMode = Boolean(sysInfo && !workerOnline && isHubOnly)
+  const maxCores = workerOnline
+    ? (sysInfo?.worker?.cpu?.logical_cores ?? sysInfo?.hpc.max_openmp_threads ?? 16)
+    : sysInfo?.hpc.execution_source === 'api_hub_only'
+      ? 16
+      : (sysInfo?.cpu.logical_cores ?? 16)
+  const cudaAvailable = workerOnline
+    ? (sysInfo?.worker?.gpu?.available ?? false)
+    : (sysInfo?.gpu.available ?? false)
+  const mpiSupported = workerOnline
+    ? (sysInfo?.worker?.mpi_supported ?? true)
+    : sysInfo?.hpc.execution_source === 'api_hub_only'
+      ? true
+      : (sysInfo?.hpc.mpi_supported ?? true)
+
+  const processOptions = [2, 4, 8].filter((p) => p <= maxCores)
+  const threadOptions = [2, 4, 8, 16].filter((t) => t <= maxCores)
+  const effectiveProcessOptions = processOptions.length > 0 ? processOptions : [1]
+  const effectiveThreadOptions = threadOptions.length > 0 ? threadOptions : [1]
+
+  const handleModeChange = (nextMode: ExecutionMode) => {
+    setMode(nextMode)
+    if (nextMode === 'sequential') {
+      setProcesses(1)
+      setThreads(1)
+    } else if (nextMode === 'openmp') {
+      setProcesses(1)
+      setThreads(effectiveThreadOptions[0])
+    } else if (nextMode === 'mpi') {
+      setProcesses(effectiveProcessOptions[0])
+      setThreads(1)
+    } else {
+      setProcesses(effectiveProcessOptions[0])
+      setThreads(effectiveThreadOptions[0])
+    }
+  }
 
   return (
     <div className="p-6 space-y-6">
@@ -126,6 +162,25 @@ export function DeblurPage() {
           Upload a blurry image, configure the HPC execution mode, and run NAFNet deblurring.
         </p>
       </div>
+
+      {isWorkerOfflineInHubMode && (
+        <div
+          role="alert"
+          className="bg-hpc-warning/10 border border-hpc-warning/40 rounded-lg p-3.5 flex items-start gap-3 text-xs"
+        >
+          <AlertTriangle size={18} className="text-hpc-warning flex-shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <div className="text-hpc-warning font-semibold">
+              Compute Worker Offline — Jobs Will Queue Until Worker Reconnects
+            </div>
+            <p className="text-hpc-textMuted">
+              The EC2 API hub does not run NAFNet, OpenMP, or MPI locally. Submitted jobs will remain in{' '}
+              <span className="font-mono text-hpc-text">queued</span> state until the remote HPC compute worker
+              connects and sends a heartbeat ({sysInfo?.worker?.note ?? 'no heartbeat received yet'}).
+            </p>
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         {/* ── Left: Upload + Config ── */}
@@ -211,7 +266,7 @@ export function DeblurPage() {
                     <button
                       key={m}
                       type="button"
-                      onClick={() => { setMode(m); setProcesses(1); setThreads(1) }}
+                      onClick={() => handleModeChange(m)}
                       className={[
                         'py-2 px-3 rounded border text-sm font-medium transition-colors',
                         mode === m
@@ -235,7 +290,7 @@ export function DeblurPage() {
                       value={processes}
                       onChange={(e) => setProcesses(Number(e.target.value))}
                     >
-                      {[2, 4, 8].filter((p) => p <= maxCores).map((p) => (
+                      {effectiveProcessOptions.map((p) => (
                         <option key={p} value={p}>{p}</option>
                       ))}
                     </select>
@@ -249,13 +304,19 @@ export function DeblurPage() {
                       value={threads}
                       onChange={(e) => setThreads(Number(e.target.value))}
                     >
-                      {[2, 4, 8, 16].filter((t) => t <= maxCores).map((t) => (
+                      {effectiveThreadOptions.map((t) => (
                         <option key={t} value={t}>{t}</option>
                       ))}
                     </select>
                   </div>
                 )}
               </div>
+
+              {(mode === 'mpi' || mode === 'hybrid') && workerOnline && !mpiSupported && (
+                <div className="bg-hpc-warning/10 border border-hpc-warning/30 rounded p-2.5 text-hpc-warning text-xs">
+                  Connected worker reports MPI unavailable ({sysInfo?.worker?.mpi_vendor ?? 'missing runtime/mpi4py'}). Submitting in {modeLabel(mode)} mode will be rejected.
+                </div>
+              )}
 
               {/* Device */}
               <div>
@@ -357,6 +418,11 @@ export function DeblurPage() {
                   </div>
                   <ProgressBar value={stageProgress(jobStatus.stage)} />
                 </div>
+                {jobStatus.status === 'queued' && isWorkerOfflineInHubMode && (
+                  <div className="bg-hpc-warning/10 border border-hpc-warning/30 rounded p-2 text-hpc-warning text-xs">
+                    Waiting for an online compute worker to claim and execute this queued job…
+                  </div>
+                )}
                 {/* Log tail */}
                 {jobStatus.logs.length > 0 && (
                   <div className="bg-hpc-dark rounded p-2 font-mono text-xs text-hpc-textMuted space-y-0.5 max-h-32 overflow-y-auto">
@@ -402,6 +468,24 @@ export function DeblurPage() {
                     <div className="text-hpc-textMuted text-xs">Wall Time</div>
                     <div className="text-hpc-text font-mono text-sm">{formatSeconds(result.timing_breakdown.total_wall_time_s)}</div>
                   </div>
+                  {result.timing_breakdown.mpi_comm_ms != null && (
+                    <div>
+                      <div className="text-hpc-textMuted text-xs">MPI Comm Overhead</div>
+                      <div className="text-hpc-text font-mono text-sm">{formatMs(result.timing_breakdown.mpi_comm_ms)}</div>
+                    </div>
+                  )}
+                  {result.timing_breakdown.network_transfer_ms != null && (
+                    <div>
+                      <div className="text-hpc-textMuted text-xs">Worker Transfer</div>
+                      <div className="text-hpc-text font-mono text-sm">{formatMs(result.timing_breakdown.network_transfer_ms)}</div>
+                    </div>
+                  )}
+                  {result.timing_breakdown.peak_rss_mb != null && (
+                    <div>
+                      <div className="text-hpc-textMuted text-xs">Peak Worker RSS</div>
+                      <div className="text-hpc-text font-mono text-sm">{result.timing_breakdown.peak_rss_mb.toFixed(1)} MB</div>
+                    </div>
+                  )}
                 </div>
               </Card>
 

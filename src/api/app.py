@@ -16,9 +16,11 @@ from src.api.routes.jobs import router as jobs_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup: Initialize HPC Job Manager
+    # Startup: Ensure HPC Job Manager is initialized for the configured output directory
     base_output_dir = os.environ.get("HPC_OUTPUT_DIR", "outputs")
-    app.state.job_manager = HPCJobManager(base_output_dir=base_output_dir)
+    existing = getattr(app.state, "job_manager", None)
+    if existing is None or str(existing.base_output_dir) != str(Path(base_output_dir)):
+        app.state.job_manager = HPCJobManager(base_output_dir=base_output_dir)
 
     # Ensure required runtime directories exist
     Path(base_output_dir).mkdir(parents=True, exist_ok=True)
@@ -26,9 +28,14 @@ async def lifespan(app: FastAPI):
 
     yield
 
-    # Shutdown: Clean up any active locks or state
-    if hasattr(app.state, "job_manager"):
-        pass
+    # Shutdown: Release cross-process lock if still held by this process
+    manager = getattr(app.state, "job_manager", None)
+    if manager is not None:
+        try:
+            if manager._cross_process_lock.is_locked:
+                manager._cross_process_lock.release()
+        except Exception:
+            pass
 
 
 app = FastAPI(
@@ -61,7 +68,7 @@ app.add_middleware(
 )
 
 # Static file serving for job outputs and benchmark plots
-outputs_path = Path("outputs")
+outputs_path = Path(os.environ.get("HPC_OUTPUT_DIR", "outputs"))
 outputs_path.mkdir(parents=True, exist_ok=True)
 app.mount("/outputs", StaticFiles(directory=str(outputs_path)), name="outputs")
 

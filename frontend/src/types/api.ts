@@ -34,6 +34,12 @@ export interface MemorySystemInfo {
   used_percent: number
 }
 
+export interface DiskSystemInfo {
+  total_gb: number
+  free_gb: number
+  used_percent: number
+}
+
 export interface GPUSystemInfo {
   available: boolean
   device_name: string | null
@@ -50,13 +56,58 @@ export interface HPCSystemInfo {
   mpi_vendor: string
   cpp_extension_loaded: boolean
   model_checkpoint_available: boolean
+  execution_source?: string
+  worker_online?: boolean
+  worker_hostname?: string | null
+  openmp_note?: string | null
+  mpi_note?: string | null
+  cpp_extension_note?: string | null
+  model_checkpoint_note?: string | null
+}
+
+export interface ApiHubSystemInfo {
+  role: string
+  hostname: string
+  os_name: string
+  api_status: string
+  cpu: CPUSystemInfo
+  memory: MemorySystemInfo
+  disk: DiskSystemInfo
+  openmp_supported: boolean
+  mpi_supported: boolean
+  cpp_extension_loaded: boolean
+  cuda_available: boolean
+  note: string
+}
+
+export interface WorkerSystemInfo {
+  online: boolean
+  status: string
+  hostname: string | null
+  os_name: string | null
+  last_heartbeat_at: string | null
+  last_heartbeat_age_s: number | null
+  device_type: string
+  cpu: CPUSystemInfo | null
+  memory: MemorySystemInfo | null
+  gpu: GPUSystemInfo | null
+  openmp_supported: boolean | null
+  max_openmp_threads: number | null
+  mpi_supported: boolean | null
+  mpi_vendor: string | null
+  cpp_extension_loaded: boolean | null
+  model_checkpoint_available: boolean | null
+  note: string
 }
 
 export interface SystemInfoResponse {
   cpu: CPUSystemInfo
   memory: MemorySystemInfo
+  disk?: DiskSystemInfo
   gpu: GPUSystemInfo
   hpc: HPCSystemInfo
+  api_hub?: ApiHubSystemInfo
+  worker?: WorkerSystemInfo
   os_name: string
 }
 
@@ -97,6 +148,9 @@ export interface TimingBreakdown {
   metric_calculation_ms: number
   total_compute_ms: number
   total_wall_time_s: number
+  mpi_comm_ms?: number | null
+  network_transfer_ms?: number | null
+  peak_rss_mb?: number | null
 }
 
 export interface ImageMetadata {

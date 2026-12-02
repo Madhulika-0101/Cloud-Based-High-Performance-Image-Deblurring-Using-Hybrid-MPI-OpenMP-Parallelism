@@ -1,0 +1,9 @@
+label,mode,device,num_procs,num_threads,image_limit,mean_wall_s,median_wall_s,min_wall_s,max_wall_s,stdev_wall_s,throughput_img_per_s,status,speedup,parallel_efficiency
+hybrid_P2_T2_N4,hybrid,cpu,2,2,4,55.7401,55.6196,55.5219,56.0788,0.2974,0.071917,OK,1.5532,0.3883
+hybrid_P2_T4_N4,hybrid,cpu,2,4,4,55.991,55.8288,55.4209,56.7234,0.6662,0.071648,OK,1.5474,0.1934
+hybrid_P4_T2_N4,hybrid,cpu,4,2,4,39.5999,39.5206,39.2226,40.0566,0.4226,0.101213,OK,2.1859,0.2732
+mpi_P2_T1_N4,mpi,cpu,2,1,4,56.7785,56.0385,55.806,58.4909,1.4875,0.07138,OK,1.5416,0.7708
+mpi_P4_T1_N4,mpi,cpu,4,1,4,39.9731,39.5728,39.5464,40.8001,0.7163,0.10108,OK,2.183,0.5457
+openmp_P1_T2_N4,openmp,cpu,1,2,4,86.2929,85.7389,85.5772,87.5624,1.1024,0.046653,OK,1.0076,0.5038
+openmp_P1_T4_N4,openmp,cpu,1,4,4,87.0574,86.6467,86.4368,88.0886,0.8992,0.046164,OK,0.997,0.2492
+sequential_P1_T1_N4,sequential,cpu,1,1,4,86.2016,86.3867,85.3344,86.8837,0.7911,0.046303,OK,1.0,1.0

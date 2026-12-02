@@ -14,7 +14,11 @@ class DeblurInferenceEngine:
         self.model = model
         self.device = device
         self.threads = threads
-        deblur_kernels.set_num_threads(threads)
+        # Do NOT call deblur_kernels.set_num_threads(threads) here: on Linux,
+        # omp_set_num_threads() mutates the shared libgomp state and overrides
+        # torch.set_num_threads(1). Each kernel receives `active_threads` directly.
+        if self.device == "cpu" and torch.get_num_threads() != 1:
+            torch.set_num_threads(1)
 
     def process_image(
         self,
@@ -25,6 +29,9 @@ class DeblurInferenceEngine:
         """Processes a single (H, W, 3) image pair and records micro-benchmarks."""
         active_threads = threads if threads is not None else self.threads
         orig_H, orig_W, C = blur_uint8.shape
+
+        if self.device == "cpu" and torch.get_num_threads() != 1:
+            torch.set_num_threads(1)
 
         # Step 1: OpenMP Preprocessing
         t0 = time.perf_counter()
@@ -60,14 +67,15 @@ class DeblurInferenceEngine:
         t5 = time.perf_counter()
         post_time = t5 - t4
 
-        # Step 4: OpenMP Perceptual Metric Evaluation
+        # Step 4: OpenMP Perceptual Metric Evaluation on the actual restored uint8 image
         t6 = time.perf_counter()
-        # Normalize sharp ground truth for accurate comparison
+        deblurred_hwc = deblur_kernels.normalize_rgb(deblurred_uint8, active_threads)
+        deblurred_chw = deblur_kernels.hwc_to_chw(deblurred_hwc, active_threads)
         sharp_hwc = deblur_kernels.normalize_rgb(sharp_uint8, active_threads)
         sharp_chw = deblur_kernels.hwc_to_chw(sharp_hwc, active_threads)
 
-        psnr_val = deblur_kernels.calculate_psnr(crop_chw, sharp_chw, 1.0, active_threads)
-        ssim_val = deblur_kernels.calculate_ssim(crop_chw, sharp_chw, active_threads)
+        psnr_val = deblur_kernels.calculate_psnr(deblurred_chw, sharp_chw, 1.0, active_threads)
+        ssim_val = deblur_kernels.calculate_ssim(deblurred_chw, sharp_chw, active_threads)
         t7 = time.perf_counter()
         metric_time = t7 - t6
 

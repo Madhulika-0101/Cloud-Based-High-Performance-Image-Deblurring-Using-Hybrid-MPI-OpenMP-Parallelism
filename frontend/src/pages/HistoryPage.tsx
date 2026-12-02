@@ -200,6 +200,24 @@ export function HistoryPage() {
                             <div className="text-hpc-textMuted">Wall Time</div>
                             <div className="text-hpc-text font-mono">{formatSeconds(result.timing_breakdown.total_wall_time_s)}</div>
                           </div>
+                          {result.timing_breakdown.mpi_comm_ms != null && (
+                            <div>
+                              <div className="text-hpc-textMuted">MPI Comm</div>
+                              <div className="text-hpc-text font-mono">{result.timing_breakdown.mpi_comm_ms.toFixed(1)} ms</div>
+                            </div>
+                          )}
+                          {result.timing_breakdown.network_transfer_ms != null && (
+                            <div>
+                              <div className="text-hpc-textMuted">Transfer</div>
+                              <div className="text-hpc-text font-mono">{result.timing_breakdown.network_transfer_ms.toFixed(1)} ms</div>
+                            </div>
+                          )}
+                          {result.timing_breakdown.peak_rss_mb != null && (
+                            <div>
+                              <div className="text-hpc-textMuted">Peak RSS</div>
+                              <div className="text-hpc-text font-mono">{result.timing_breakdown.peak_rss_mb.toFixed(1)} MB</div>
+                            </div>
+                          )}
                         </div>
 
                         {/* Quality */}

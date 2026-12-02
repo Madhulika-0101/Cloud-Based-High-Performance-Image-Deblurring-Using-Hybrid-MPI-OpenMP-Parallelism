@@ -28,19 +28,16 @@ from src.api.schemas import (
     ImageUrlsResponse,
     QualityMetricsResponse,
     TimingBreakdownResponse,
+    WorkerHeartbeatRequest,
     ALLOWED_IMAGE_EXTENSIONS,
     MAX_IMAGE_SIZE_BYTES,
     MIN_IMAGE_DIMENSION,
     MAX_IMAGE_DIMENSION,
 )
 from src.api.job_manager import HPCJobManager, HPCBusyError, is_valid_job_id
+from src.api.dependencies import get_job_manager
 
 router = APIRouter(prefix="/jobs", tags=["Jobs"])
-
-
-def get_job_manager() -> HPCJobManager:
-    from src.api.app import app
-    return app.state.job_manager
 
 
 @router.post("", response_model=JobSubmissionResponse, status_code=202)
@@ -130,16 +127,32 @@ async def submit_job(
             )
         sharp_filename = reference_image.filename
 
-    # 4. Validate Device
-    cuda_available = torch.cuda.is_available() if torch is not None else False
+    # 4. Validate Device & Execution Parameters against Active Compute Node
+    worker_telemetry = manager.get_active_worker_telemetry()
+    remote_worker_mode = (torch is None) or bool(os.environ.get("HPC_WORKER_MODE"))
+
+    if worker_telemetry is not None:
+        cuda_available = bool(worker_telemetry.get("cuda_available", False))
+        max_cores = int(
+            worker_telemetry.get("cpu_logical_cores")
+            or worker_telemetry.get("max_openmp_threads")
+            or 16
+        )
+        mpi_available = bool(worker_telemetry.get("mpi_supported", False))
+    else:
+        cuda_available = torch.cuda.is_available() if torch is not None else False
+        local_cores = psutil.cpu_count(logical=True) or 2
+        # In hub-only remote mode before worker connects, allow up to 16 queued units
+        # so jobs can wait for the worker; the worker validates at execution time.
+        max_cores = max(local_cores, 16) if remote_worker_mode else local_cores
+        mpi_available = True  # Checked by worker / local launcher
+
     if device == InferenceDevice.CUDA and not cuda_available:
+        target_label = "connected compute worker" if worker_telemetry is not None else "this host"
         raise HTTPException(
             status_code=400,
-            detail="CUDA device requested, but CUDA is not available on this host.",
+            detail=f"CUDA device requested, but CUDA is not available on {target_label}.",
         )
-
-    # 5. Validate Execution Parameters & Mode Constraints
-    max_cores = psutil.cpu_count(logical=True) or 16
 
     if mode == ExecutionMode.SEQUENTIAL:
         processes = 1
@@ -149,20 +162,30 @@ async def submit_job(
         if threads > max_cores:
             raise HTTPException(
                 status_code=400,
-                detail=f"Requested {threads} OpenMP threads exceeds host logical cores ({max_cores}).",
+                detail=f"Requested {threads} OpenMP threads exceeds compute node logical cores ({max_cores}).",
             )
     elif mode == ExecutionMode.MPI:
         threads = 1
+        if worker_telemetry is not None and not mpi_available:
+            raise HTTPException(
+                status_code=400,
+                detail="MPI mode requested, but MPI runtime/mpi4py is unavailable on the connected worker.",
+            )
         if processes > max_cores:
             raise HTTPException(
                 status_code=400,
-                detail=f"Requested {processes} MPI processes exceeds host logical cores ({max_cores}).",
+                detail=f"Requested {processes} MPI processes exceeds compute node logical cores ({max_cores}).",
             )
     elif mode == ExecutionMode.HYBRID:
+        if worker_telemetry is not None and not mpi_available:
+            raise HTTPException(
+                status_code=400,
+                detail="Hybrid mode requested, but MPI runtime/mpi4py is unavailable on the connected worker.",
+            )
         if (processes * threads) > (max_cores * 2):
             raise HTTPException(
                 status_code=400,
-                detail=f"Requested total worker units ({processes * threads}) excessively exceeds host cores ({max_cores}).",
+                detail=f"Requested total worker units ({processes * threads}) excessively exceeds compute node cores ({max_cores}).",
             )
 
     # 6. Submit Job to Job Manager
@@ -188,6 +211,16 @@ async def submit_job(
 # ==============================================================================
 # Worker Dispatch Endpoints (HPC Distributed Compute Node Interface)
 # ==============================================================================
+
+@router.post("/worker/heartbeat")
+async def worker_heartbeat(
+    payload: WorkerHeartbeatRequest,
+    manager: HPCJobManager = Depends(get_job_manager),
+):
+    """Records live HPC capabilities and liveness from a connected compute worker."""
+    manager.record_worker_heartbeat(payload.model_dump())
+    return {"status": "ok"}
+
 
 @router.get("/worker/poll")
 async def poll_worker_task(manager: HPCJobManager = Depends(get_job_manager)):
@@ -247,6 +280,8 @@ async def complete_worker_job(
         )
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     return {"status": "ok", "job_id": job_id}
 
 
@@ -298,6 +333,13 @@ async def get_job_result(job_id: str, manager: HPCJobManager = Depends(get_job_m
         raise HTTPException(
             status_code=400,
             detail=f"Job '{job_id}' is not completed yet (current status: '{job['status']}').",
+        )
+
+    out_file = Path(job["files"]["restored_deblur"]).resolve()
+    if not out_file.is_relative_to(manager.jobs_dir.resolve()) or not out_file.exists():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Restored output file is missing for completed job '{job_id}'.",
         )
 
     # Build URLs with actual file extensions from disk

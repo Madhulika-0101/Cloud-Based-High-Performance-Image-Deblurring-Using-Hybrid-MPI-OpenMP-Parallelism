@@ -85,6 +85,9 @@ class TimingBreakdownResponse(BaseModel):
     metric_calculation_ms: float
     total_compute_ms: float
     total_wall_time_s: float
+    mpi_comm_ms: Optional[float] = None
+    network_transfer_ms: Optional[float] = None
+    peak_rss_mb: Optional[float] = None
 
 
 class ImageMetadataResponse(BaseModel):
@@ -142,6 +145,12 @@ class MemorySystemInfo(BaseModel):
     used_percent: float
 
 
+class DiskSystemInfo(BaseModel):
+    total_gb: float
+    free_gb: float
+    used_percent: float
+
+
 class GPUSystemInfo(BaseModel):
     available: bool
     device_name: Optional[str] = None
@@ -158,13 +167,81 @@ class HPCSystemInfo(BaseModel):
     mpi_vendor: str
     cpp_extension_loaded: bool
     model_checkpoint_available: bool
+    execution_source: str = "local_host"
+    worker_online: bool = False
+    worker_hostname: Optional[str] = None
+    openmp_note: Optional[str] = None
+    mpi_note: Optional[str] = None
+    cpp_extension_note: Optional[str] = None
+    model_checkpoint_note: Optional[str] = None
+
+
+class ApiHubSystemInfo(BaseModel):
+    role: str = "api_hub"
+    hostname: str
+    os_name: str
+    api_status: str = "healthy"
+    cpu: CPUSystemInfo
+    memory: MemorySystemInfo
+    disk: DiskSystemInfo
+    openmp_supported: bool
+    mpi_supported: bool
+    cpp_extension_loaded: bool
+    cuda_available: bool
+    note: str
+
+
+class WorkerSystemInfo(BaseModel):
+    online: bool = False
+    status: str = "offline"
+    hostname: Optional[str] = None
+    os_name: Optional[str] = None
+    last_heartbeat_at: Optional[str] = None
+    last_heartbeat_age_s: Optional[float] = None
+    device_type: str = "Unavailable (worker offline)"
+    cpu: Optional[CPUSystemInfo] = None
+    memory: Optional[MemorySystemInfo] = None
+    gpu: Optional[GPUSystemInfo] = None
+    openmp_supported: Optional[bool] = None
+    max_openmp_threads: Optional[int] = None
+    mpi_supported: Optional[bool] = None
+    mpi_vendor: Optional[str] = None
+    cpp_extension_loaded: Optional[bool] = None
+    model_checkpoint_available: Optional[bool] = None
+    note: str = "No compute worker currently connected."
+
+
+class WorkerHeartbeatRequest(BaseModel):
+    hostname: Optional[str] = None
+    os_name: Optional[str] = None
+    device_type: Optional[str] = None
+    cpu_model: Optional[str] = None
+    cpu_physical_cores: Optional[int] = None
+    cpu_logical_cores: Optional[int] = None
+    cpu_usage_percent: Optional[float] = None
+    memory_total_gb: Optional[float] = None
+    memory_available_gb: Optional[float] = None
+    memory_used_percent: Optional[float] = None
+    openmp_supported: bool = False
+    max_openmp_threads: int = 1
+    mpi_supported: bool = False
+    mpi_vendor: str = "Unavailable"
+    cpp_extension_loaded: bool = False
+    model_checkpoint_available: bool = False
+    cuda_available: bool = False
+    gpu_name: Optional[str] = None
+    gpu_total_vram_mb: Optional[float] = None
+    cuda_version: Optional[str] = None
 
 
 class SystemInfoResponse(BaseModel):
     cpu: CPUSystemInfo
     memory: MemorySystemInfo
+    disk: DiskSystemInfo
     gpu: GPUSystemInfo
     hpc: HPCSystemInfo
+    api_hub: ApiHubSystemInfo
+    worker: WorkerSystemInfo
     os_name: str
 
 

@@ -9,16 +9,40 @@ const puppeteer = require('../frontend/node_modules/puppeteer-core')
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
 
-const EDGE_PATH = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
-const OUTPUT_DIR = path.join(ROOT, 'outputs', 'browser_evidence')
+const EDGE_PATH = process.env.E2E_EDGE_PATH || 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe'
+const FRONTEND_URL = process.env.E2E_FRONTEND_URL || 'http://localhost:5173'
+const OUTPUT_DIR = process.env.E2E_OUTPUT_DIR || path.join(ROOT, 'outputs', 'browser_evidence_v2')
+const OFFLINE_ONLY = process.env.E2E_OFFLINE_ONLY === '1'
+const EXPECT_REMOTE_WORKER = process.env.E2E_EXPECT_REMOTE_WORKER === '1'
 
 fs.mkdirSync(OUTPUT_DIR, { recursive: true })
+
+async function clickButtonByText(page, text, exact = false) {
+  const clicked = await page.evaluate(
+    (target, isExact) => {
+      const btns = Array.from(document.querySelectorAll('button'))
+      const btn = btns.find((b) => (isExact ? b.innerText.trim() === target : b.innerText.includes(target)))
+      if (btn) {
+        btn.click()
+        return true
+      }
+      return false
+    },
+    text,
+    exact
+  )
+  if (!clicked) {
+    throw new Error(`Button not found: "${text}" (exact=${exact})`)
+  }
+}
 
 async function runBrowserTest() {
   console.log('='.repeat(70))
   console.log('       STARTING GENUINE END-TO-END BROWSER DEMONSTRATION')
   console.log('='.repeat(70))
   console.log(`Using Browser Binary: ${EDGE_PATH}`)
+  console.log(`Frontend URL:         ${FRONTEND_URL}`)
+  console.log(`Screenshots Dir:      ${OUTPUT_DIR}`)
 
   const browser = await puppeteer.launch({
     executablePath: EDGE_PATH,
@@ -35,10 +59,38 @@ async function runBrowserTest() {
 
   try {
     // ------------------------------------------------------------------------
-    // Step 1: Open Dashboard
+    // Optional Offline-Worker Notice Verification
     // ------------------------------------------------------------------------
-    console.log('\n[Step 1] Navigating to http://localhost:5173 (Dashboard)...')
-    await page.goto('http://localhost:5173', { waitUntil: 'networkidle0', timeout: 15000 })
+    if (OFFLINE_ONLY) {
+      console.log(`\n[Offline Check] Navigating to ${FRONTEND_URL} (Dashboard)...`)
+      await page.goto(FRONTEND_URL, { waitUntil: 'networkidle0', timeout: 15000 })
+      await page.waitForFunction(
+        () => document.body.innerText.includes('Backend connected') && document.body.innerText.includes('Worker Offline'),
+        { timeout: 10000 }
+      )
+      await page.waitForFunction(
+        () => document.body.innerText.includes('Compute Worker Offline:'),
+        { timeout: 10000 }
+      )
+      console.log('  -> Confirmed: Dashboard displays "Worker Offline" badge and offline notice.')
+
+      await clickButtonByText(page, 'Deblur Image')
+      await page.waitForFunction(
+        () => document.body.innerText.includes('Compute Worker Offline — Jobs Will Queue Until Worker Reconnects'),
+        { timeout: 10000 }
+      )
+      console.log('  -> Confirmed: Deblur page displays explicit offline-worker queue warning banner.')
+      const offlineShot = path.join(OUTPUT_DIR, '00_offline_worker_notice.png')
+      await page.screenshot({ path: offlineShot, fullPage: true })
+      console.log(`  -> Screenshot saved: ${offlineShot}`)
+      return
+    }
+
+    // ------------------------------------------------------------------------
+    // Step 1: Open Dashboard (Dual API Hub + Compute Worker Telemetry)
+    // ------------------------------------------------------------------------
+    console.log(`\n[Step 1] Navigating to ${FRONTEND_URL} (Dashboard)...`)
+    await page.goto(FRONTEND_URL, { waitUntil: 'networkidle0', timeout: 15000 })
 
     // Wait for header and backend connection indicator
     await page.waitForSelector('h1', { timeout: 10000 })
@@ -52,28 +104,42 @@ async function runBrowserTest() {
     )
     console.log('  -> Confirmed: "Backend connected" indicator visible in browser.')
 
+    // Wait for dual telemetry cards
+    await page.waitForFunction(
+      () =>
+        document.body.innerText.includes('EC2 API Host (Control & Storage Hub)') &&
+        document.body.innerText.includes('Connected Compute Worker (WSL2 / HPC Node)'),
+      { timeout: 10000 }
+    )
+
+    if (EXPECT_REMOTE_WORKER) {
+      await page.waitForFunction(
+        () => document.body.innerText.includes('Worker Online'),
+        { timeout: 25000 }
+      )
+      console.log('  -> Confirmed: "Worker Online" badge and live compute worker telemetry visible.')
+    }
+
     // Verify hardware telemetry values
     const bodyText = await page.evaluate(() => document.body.innerText)
-    const hasCpu = bodyText.includes('Physical / Logical') || bodyText.includes('CPU')
-    const hasGpu = bodyText.includes('NVIDIA') || bodyText.includes('GPU') || bodyText.includes('Available')
+    const hasApiHub = bodyText.includes('API Host CPU') && bodyText.includes('API Host RAM')
+    const hasWorkerCard = bodyText.includes('Worker CPU') && bodyText.includes('Worker RAM')
     const hasBenchmarkMatrix = bodyText.includes('Historical Benchmark Results') && bodyText.includes('Sequential P1T1')
 
-    console.log(`  -> Telemetry verified: CPU Cores (${hasCpu}), GPU (${hasGpu}), Benchmark Matrix (${hasBenchmarkMatrix})`)
-    if (!hasCpu || !hasBenchmarkMatrix) throw new Error('Dashboard telemetry or benchmark matrix failed to render!')
+    console.log(`  -> Telemetry verified: API Hub (${hasApiHub}), Worker Card (${hasWorkerCard}), Benchmark Matrix (${hasBenchmarkMatrix})`)
+    if (!hasApiHub || !hasWorkerCard || !hasBenchmarkMatrix) {
+      throw new Error('Dashboard dual-host telemetry or benchmark matrix failed to render!')
+    }
 
     const dashShot = path.join(OUTPUT_DIR, '01_dashboard.png')
     await page.screenshot({ path: dashShot, fullPage: true })
     console.log(`  -> Screenshot saved: ${dashShot}`)
 
     // ------------------------------------------------------------------------
-    // Step 2: Navigate to Deblur Image (Without Reference)
+    // Step 2: Navigate to Deblur Image (OpenMP WITHOUT Reference)
     // ------------------------------------------------------------------------
-    console.log('\n[Step 2] Navigating to "Deblur Image" and running job WITHOUT reference image...')
-    await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('button'))
-      const deblurBtn = btns.find((b) => b.innerText.includes('Deblur Image'))
-      if (deblurBtn) deblurBtn.click()
-    })
+    console.log('\n[Step 2] Navigating to "Deblur Image" and running OpenMP job WITHOUT reference image...')
+    await clickButtonByText(page, 'Deblur Image')
 
     await page.waitForFunction(() => document.body.innerText.includes('Blurry Image (required)'), { timeout: 5000 })
 
@@ -87,31 +153,23 @@ async function runBrowserTest() {
     console.log('  -> Blurry image preview rendered in browser.')
 
     // Select OpenMP mode
-    await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('button'))
-      const ompBtn = btns.find((b) => b.innerText.trim() === 'OpenMP')
-      if (ompBtn) ompBtn.click()
-    })
+    await clickButtonByText(page, 'OpenMP', true)
 
     // Submit Job
-    console.log('  -> Submitting job...')
-    await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('button'))
-      const submitBtn = btns.find((b) => b.innerText.includes('Submit Job'))
-      if (submitBtn) submitBtn.click()
-    })
+    console.log('  -> Submitting OpenMP job...')
+    await clickButtonByText(page, 'Submit Job')
 
     // Wait for Job Status card to appear
     await page.waitForFunction(() => document.body.innerText.includes('Job Status'), { timeout: 10000 })
     console.log('  -> Job accepted; status card visible in browser.')
 
     // Wait for job completion (up to 60s)
-    console.log('  -> Waiting for job to transition through stages to completed...')
+    console.log('  -> Waiting for OpenMP job to transition through stages to completed...')
     await page.waitForFunction(
       () => document.body.innerText.includes('completed') && document.body.innerText.includes('Timing Breakdown'),
       { timeout: 60000 }
     )
-    console.log('  -> Job completed successfully!')
+    console.log('  -> OpenMP job completed successfully!')
 
     // Verify Quality Metrics says reference not provided
     const noRefText = await page.evaluate(() => document.body.innerText)
@@ -128,132 +186,146 @@ async function runBrowserTest() {
     console.log(`  -> Screenshot saved: ${deblurNoRefShot}`)
 
     // ------------------------------------------------------------------------
-    // Step 3: Deblur Image WITH Sharp Reference Image
+    // Step 3: Deblur Image WITH Sharp Reference Image (MPI 2P)
     // ------------------------------------------------------------------------
-    console.log('\n[Step 3] Submitting new job WITH sharp reference image (evaluating PSNR/SSIM)...')
+    console.log('\n[Step 3] Submitting MPI (2P) job WITH sharp reference image (evaluating PSNR/SSIM)...')
     const sharpImgPath = path.join(ROOT, 'data', 'browser_tests', 'test_sharp.png')
     const refInput = await page.$('#ref-input')
     await refInput.uploadFile(sharpImgPath)
     console.log(`  -> Attached sharp reference: ${sharpImgPath}`)
 
-    // Wait for reference filename display
     await page.waitForFunction(() => document.body.innerText.includes('test_sharp.png'), { timeout: 5000 })
 
-    // Submit job with reference
-    await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('button'))
-      const submitBtn = btns.find((b) => b.innerText.includes('Submit Job'))
-      if (submitBtn) submitBtn.click()
-    })
+    // Select MPI mode (defaults to 2 processes)
+    await clickButtonByText(page, 'MPI', true)
+    await clickButtonByText(page, 'Submit Job')
 
-    console.log('  -> Job with reference submitted. Waiting for completion...')
+    console.log('  -> MPI job with reference submitted. Waiting for completion...')
     await page.waitForFunction(
       () => {
         const text = document.body.innerText
-        return text.includes('completed') && text.includes('PSNR') && text.includes('dB') && text.includes('SSIM')
+        return (
+          text.includes('completed') &&
+          text.includes('PSNR') &&
+          text.includes('dB') &&
+          text.includes('SSIM') &&
+          text.includes('2P×1T')
+        )
       },
-      { timeout: 60000 }
+      { timeout: 90000 }
     )
-    console.log('  -> Job with reference completed! PSNR and SSIM are now visible.')
+    const mpiText = await page.evaluate(() => document.body.innerText)
+    if (EXPECT_REMOTE_WORKER && !mpiText.includes('MPI Comm Overhead')) {
+      throw new Error('Expected MPI Comm Overhead timing tile for remote MPI job!')
+    }
+    console.log('  -> MPI (2P) job with reference completed! PSNR, SSIM, and MPI Comm Overhead visible.')
 
-    const withRefText = await page.evaluate(() => document.body.innerText)
-    const hasPsnrDb = withRefText.includes('dB')
-    const hasSsim = withRefText.includes('SSIM')
-    console.log(`  -> PSNR dB present: ${hasPsnrDb}, SSIM present: ${hasSsim}`)
-    if (!hasPsnrDb || !hasSsim) throw new Error('Expected PSNR dB and SSIM to be present when reference is provided!')
-
-    const deblurWithRefShot = path.join(OUTPUT_DIR, '03_deblur_with_reference.png')
-    await page.screenshot({ path: deblurWithRefShot, fullPage: true })
-    console.log(`  -> Screenshot saved: ${deblurWithRefShot}`)
+    const deblurMpiShot = path.join(OUTPUT_DIR, '03_deblur_mpi_with_reference.png')
+    await page.screenshot({ path: deblurMpiShot, fullPage: true })
+    console.log(`  -> Screenshot saved: ${deblurMpiShot}`)
 
     // ------------------------------------------------------------------------
-    // Step 4: HPC Analytics Page
+    // Step 4: Deblur Image WITH Sharp Reference Image (Hybrid MPI-OpenMP 2P x 2T)
     // ------------------------------------------------------------------------
-    console.log('\n[Step 4] Navigating to "HPC Analytics" page...')
-    await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('button'))
-      const analyticsBtn = btns.find((b) => b.innerText.includes('HPC Analytics'))
-      if (analyticsBtn) analyticsBtn.click()
-    })
+    console.log('\n[Step 4] Submitting Hybrid MPI-OpenMP (2P x 2T) job WITH sharp reference image...')
+    await clickButtonByText(page, 'Hybrid MPI-OpenMP', true)
+    await clickButtonByText(page, 'Submit Job')
+
+    console.log('  -> Hybrid job submitted. Waiting for completion...')
+    await page.waitForFunction(
+      () => {
+        const text = document.body.innerText
+        return (
+          text.includes('completed') &&
+          text.includes('PSNR') &&
+          text.includes('SSIM') &&
+          text.includes('2P×2T')
+        )
+      },
+      { timeout: 90000 }
+    )
+    const hybridText = await page.evaluate(() => document.body.innerText)
+    if (EXPECT_REMOTE_WORKER) {
+      if (!hybridText.includes('MPI Comm Overhead') || !hybridText.includes('Worker Transfer') || !hybridText.includes('Peak Worker RSS')) {
+        throw new Error('Expected MPI Comm Overhead, Worker Transfer, and Peak Worker RSS for remote Hybrid job!')
+      }
+    }
+    console.log('  -> Hybrid (2P x 2T) job completed! Full worker telemetry and metrics visible.')
+
+    const deblurHybridShot = path.join(OUTPUT_DIR, '04_deblur_hybrid_with_reference.png')
+    await page.screenshot({ path: deblurHybridShot, fullPage: true })
+    console.log(`  -> Screenshot saved: ${deblurHybridShot}`)
+
+    // ------------------------------------------------------------------------
+    // Step 5: HPC Analytics Page
+    // ------------------------------------------------------------------------
+    console.log('\n[Step 5] Navigating to "HPC Analytics" page...')
+    await clickButtonByText(page, 'HPC Analytics')
 
     await page.waitForFunction(() => document.body.innerText.includes('Historical benchmark results'), { timeout: 10000 })
     await page.waitForSelector('.recharts-responsive-container', { timeout: 10000 })
     console.log('  -> Recharts visualizations rendered successfully.')
 
     // Switch to "Benchmark Plots" tab
-    await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('button'))
-      const plotsTab = btns.find((b) => b.innerText.includes('Benchmark Plots'))
-      if (plotsTab) plotsTab.click()
-    })
+    await clickButtonByText(page, 'Benchmark Plots')
     await page.waitForFunction(() => document.body.innerText.includes('Execution Time vs Configuration'), { timeout: 5000 })
     console.log('  -> Benchmark Plots tab rendered successfully.')
 
     // Switch to "Per-Image Metrics" tab
-    await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('button'))
-      const perImgTab = btns.find((b) => b.innerText.includes('Per-Image Metrics'))
-      if (perImgTab) perImgTab.click()
-    })
+    await clickButtonByText(page, 'Per-Image Metrics')
     await page.waitForFunction(() => document.body.innerText.includes('synthetic_0100'), { timeout: 5000 })
     console.log('  -> Per-Image Metrics table rendered successfully.')
 
-    const analyticsShot = path.join(OUTPUT_DIR, '04_analytics.png')
+    const analyticsShot = path.join(OUTPUT_DIR, '05_analytics.png')
     await page.screenshot({ path: analyticsShot, fullPage: true })
     console.log(`  -> Screenshot saved: ${analyticsShot}`)
 
     // ------------------------------------------------------------------------
-    // Step 5: Job History Page
+    // Step 6: Job History Page
     // ------------------------------------------------------------------------
-    console.log('\n[Step 5] Navigating to "Job History" page...')
-    await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('button'))
-      const histBtn = btns.find((b) => b.innerText.includes('Job History'))
-      if (histBtn) histBtn.click()
-    })
+    console.log('\n[Step 6] Navigating to "Job History" page...')
+    await clickButtonByText(page, 'Job History')
 
     await page.waitForFunction(() => document.body.innerText.includes('Recent HPC deblurring jobs'), { timeout: 5000 })
     await page.waitForFunction(() => document.body.innerText.includes('job_'), { timeout: 5000 })
     console.log('  -> Job History table populated with submitted jobs.')
 
-    // Expand the first job
+    // Expand the first job (most recent: Hybrid 2P x 2T)
     await page.evaluate(() => {
       const jobRow = document.querySelector('button .font-mono')
       if (jobRow) jobRow.closest('button').click()
     })
     await page.waitForFunction(() => document.body.innerText.includes('Execution Logs'), { timeout: 5000 })
-    console.log('  -> Job row expanded; execution logs and details verified.')
+    if (EXPECT_REMOTE_WORKER) {
+      await page.waitForFunction(
+        () => document.body.innerText.includes('MPI Comm') && document.body.innerText.includes('Peak RSS'),
+        { timeout: 5000 }
+      )
+    }
+    console.log('  -> Job row expanded; execution logs and worker metrics verified.')
 
-    const historyShot = path.join(OUTPUT_DIR, '05_history.png')
+    const historyShot = path.join(OUTPUT_DIR, '06_history.png')
     await page.screenshot({ path: historyShot, fullPage: true })
     console.log(`  -> Screenshot saved: ${historyShot}`)
 
     // ------------------------------------------------------------------------
-    // Step 6: Edge Case & Validation Testing in Browser
+    // Step 7: Edge Case & Validation Testing in Browser
     // ------------------------------------------------------------------------
-    console.log('\n[Step 6] Testing edge cases & upload validation in browser...')
-    await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('button'))
-      const deblurBtn = btns.find((b) => b.innerText.includes('Deblur Image'))
-      if (deblurBtn) deblurBtn.click()
-    })
+    console.log('\n[Step 7] Testing edge cases & upload validation in browser...')
+    await clickButtonByText(page, 'Deblur Image')
     await page.waitForFunction(() => document.body.innerText.includes('Blurry Image (required)'), { timeout: 5000 })
 
-    // 6a. Corrupt file upload
+    // Corrupt file upload
     const corruptPath = path.join(ROOT, 'data', 'browser_tests', 'corrupt.png')
     const blurInput2 = await page.$('#blur-input')
     await blurInput2.uploadFile(corruptPath)
 
-    await page.evaluate(() => {
-      const btns = Array.from(document.querySelectorAll('button'))
-      const submitBtn = btns.find((b) => b.innerText.includes('Submit Job'))
-      if (submitBtn) submitBtn.click()
-    })
+    await clickButtonByText(page, 'Submit Job')
 
     await page.waitForFunction(() => document.body.innerText.includes('Corrupted or invalid image file'), { timeout: 5000 })
     console.log('  -> Confirmed: Corrupt image upload correctly produces validation error in browser UI.')
 
-    const validationShot = path.join(OUTPUT_DIR, '06_validation_error.png')
+    const validationShot = path.join(OUTPUT_DIR, '07_validation_error.png')
     await page.screenshot({ path: validationShot, fullPage: true })
     console.log(`  -> Screenshot saved: ${validationShot}`)
 

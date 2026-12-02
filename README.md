@@ -7,306 +7,271 @@
 
 ---
 
-## 1. Project Objective
+## 1. Project Objective & Problem Statement
 
-The goal of this project is to design, implement, and benchmark a native Windows High-Performance Computing (HPC) system for computationally demanding image deblurring using **hybrid MPI-OpenMP parallelism**.
+Motion blur degrades high-resolution digital imagery, and deep neural restoration models such as **NAFNet (Nonlinear Activation Free Network)** are computationally expensive on CPU hardware (~19–22 seconds per 1280×720 frame on a single CPU thread).
 
-While the application domain is motion deblurring via a state-of-the-art deep learning model (NAFNet), the central academic contribution focuses on:
-- **Distributed-memory parallelism** across independent processes using the Message Passing Interface (MPI).
-- **Shared-memory thread parallelism** across multi-core processors using OpenMP.
-- **Hybrid MPI + OpenMP scaling**, workload partitioning, synchronization, and communication overhead analysis.
-- **Empirical speedup, efficiency, and throughput** benchmarking comparing sequential baseline, MPI-only, OpenMP-only, and hybrid executions.
+This project designs, implements, and benchmarks a **Hybrid MPI–OpenMP High-Performance Computing (HPC)** system for image deblurring, paired with a **Cloud API Hub + Remote Compute Worker** web platform.
 
----
-
-## 2. Why Image Deblurring, NAFNet, & GoPro?
-
-### 2.1 Why Image Deblurring?
-Image deblurring exhibits distinct HPC characteristics:
-- **Independent High-Dimensional Tasks:** Collections of high-resolution images (1280×720) can be partitioned across distributed nodes/processes without cross-image data dependencies (embarrassingly parallel at the image level).
-- **Compute-Intensive Local Transformations:** Preprocessing, normalization, tensor reordering, denormalization, and perceptual metrics (PSNR, SSIM) demand millions of element-wise arithmetic operations, creating an ideal workload for OpenMP shared-memory vectorization and multi-threading.
-- **I/O and Communication Balance:** Balances memory bandwidth, disk access, MPI task scheduling, and compute kernels.
-
-### 2.2 Why NAFNet?
-- **NAFNet (Nonlinear Activation Free Network)** (ECCV 2022) removes complex non-linear activations (like GELU/ReLU) and replaces them with multiplication gates, matching or exceeding transformer restoration performance with lower computational complexity.
-- We utilize the official ECCV 2022 pretrained width-32 and width-64 GoPro checkpoints, avoiding training from scratch while providing an authentic workload.
-
-### 2.3 Why the GoPro Dataset?
-- The **GoPro Deblurring Dataset** (Nah et al., CVPR 2017) is the standard benchmark in dynamic scene deblurring, featuring 3,214 real-world blur/sharp image pairs (1,111 test pairs) at 1280×720 resolution.
+Core engineering and HPC objectives:
+- **Distributed-memory parallelism (MPI / `mpi4py`):**
+  - *Batch mode (`src/main.py`):* Partitions collections of images across MPI ranks using static block decomposition (`WorkloadDistributor`) or dynamic master-worker scheduling (`DynamicScheduler`).
+  - *Single-image worker mode (`src/worker/mpi_runner.py`):* Partitions individual high-resolution images into overlapping horizontal strips with a **64 px halo** across MPI ranks and stitches the core slices back on Rank 0.
+- **Shared-memory parallelism (C++17 + OpenMP via `pybind11`):** Accelerates RGB uint8↔float32 normalization, HWC↔CHW layout transposition, reflection padding/cropping, MSE, PSNR, and SSIM in `deblur_kernels`, while pinning PyTorch CPU inference to `torch.set_num_threads(1)` to avoid thread oversubscription.
+- **Hybrid MPI + OpenMP execution:** Combines $P$ distributed MPI ranks with $T$ OpenMP threads per rank.
+- **Cloud API Hub + Remote Compute Worker (Option A):** Keeps the AWS EC2 control plane lightweight (Nginx + FastAPI + React static bundle) while dispatching heavy MPI/OpenMP/PyTorch jobs over HTTP polling to a remote HPC compute worker.
+- **Reproducible empirical benchmarking:** Evaluates strong scaling, speedup, parallel efficiency, throughput, and variance across Sequential, OpenMP, MPI, and Hybrid configurations.
 
 ---
 
-## 3. High-Performance Computing Architecture
+## 2. Hybrid MPI–OpenMP Architecture & NAFNet Inference Pipeline
 
-The architecture partitions responsibilities cleanly:
-1. **Application & Orchestration Layer (Python):** Handles command-line dispatch, dataset indexing, task allocation, PyTorch NAFNet inference, and CSV/plot generation.
-2. **Distributed Workload Layer (MPI / mpi4py):** Distributes image indices among ranks via `MPI_Scatterv`/`MPI_Bcast`, synchronizes processes, and reduces performance/quality metrics via `MPI_Reduce`/`MPI_Gatherv`.
-3. **Shared-Memory Computational Kernel (C++ / OpenMP):** Implements high-throughput multi-threaded image preprocessing, RGB normalization, postprocessing, PSNR, and SSIM computation, exposed to Python via `pybind11`.
+### 2.1 NAFNet Inference Pipeline (`src/inference/`)
+Each image (or MPI strip) passes through `DeblurInferenceEngine.process_image()` (`src/inference/inference_engine.py`):
+1. **OpenMP Preprocessing (`deblur_kernels`):**
+   - `normalize_rgb`: uint8 `[0, 255]` → float32 `[0.0, 1.0]` (`H, W, 3`).
+   - `hwc_to_chw`: Reorders layout to `(3, H, W)`.
+   - `pad_image_reflect`: Reflect-pads height and width up to multiples of `64` (required by NAFNet's U-Net encoder-decoder depth).
+2. **NAFNet Forward Pass (`src/inference/nafnet_model.py`, `src/inference/model_loader.py`):**
+   - Loads pretrained `NAFNet-GoPro-width32.pth` (`width=32`, strict checkpoint validation, frozen weights).
+   - Enforces `torch.set_num_threads(1)` on CPU so PyTorch intra-op threads do not contend with MPI ranks or OpenMP threads.
+3. **OpenMP Postprocessing (`deblur_kernels`):**
+   - `crop_image`: Removes reflection padding back to original `(H, W)`.
+   - `chw_to_hwc` & `denormalize_rgb`: Clamps and converts float32 `[0.0, 1.0]` back to uint8 `[0, 255]`.
+4. **OpenMP Quality Evaluation (when ground-truth reference is available):**
+   - `calculate_mse`, `calculate_psnr`, and `calculate_ssim` evaluated on the final restored uint8 frame.
 
-```mermaid
-flowchart TD
-    subgraph MPI_Layer ["Distributed Memory (MPI Processes)"]
-        Rank0["Rank 0 (Master)"]
-        Rank1["Rank 1 (Worker)"]
-        RankN["Rank N-1 (Worker)"]
-    end
+> **Thread-safety note:** `DeblurInferenceEngine` passes `active_threads` directly to each `deblur_kernels` function instead of calling `deblur_kernels.set_num_threads(...)`, preventing `omp_set_num_threads()` from mutating global `libgomp` state on Linux and overriding `torch.set_num_threads(1)`.
 
-    Dataset["GoPro Dataset (1280x720)"] --> Rank0
-    Rank0 -->|Static / Dynamic Partitioning| Rank1
-    Rank0 -->|Static / Dynamic Partitioning| RankN
+### 2.2 C++ OpenMP Extension (`cpp/`)
+- **Kernels:** `cpp/include/image_kernels.hpp`, `cpp/src/image_kernels.cpp`, `cpp/include/metrics.hpp`, `cpp/src/metrics.cpp`.
+- **PyBind11 Bindings:** `cpp/bindings/bindings.cpp` exposes `normalize_rgb`, `denormalize_rgb`, `hwc_to_chw`, `chw_to_hwc`, `pad_image_reflect`, `crop_image`, `calculate_mse`, `calculate_psnr`, `calculate_ssim`, `set_num_threads`, and `get_num_threads`.
+- **Cross-Platform Build:** `CMakeLists.txt` compiles with `/openmp` on MSVC (Windows) and `-fopenmp -O3` on GCC/Clang (Linux). Prebuilt Windows binary `deblur_kernels.cp312-win_amd64.pyd` resides at the repository root.
 
-    subgraph OpenMP_Layer ["Shared Memory (OpenMP Threads per Process)"]
-        T0["Thread 0"]
-        T1["Thread 1"]
-        Tm["Thread M-1"]
-    end
+### 2.3 Cloud API Hub + Remote Compute Worker (`src/api/`, `src/worker/`, `frontend/`)
+- **FastAPI Hub (`src/api/app.py`):** Serves REST endpoints (`/api/health`, `/api/system`, `/api/benchmarks`, `/api/jobs`), static job outputs (`/outputs`), and benchmark files (`/results`). Enforces single-active-job locking (`asyncio.Lock` + `filelock.FileLock`) and persists job metadata under `outputs/jobs/<job_id>/job_meta.json`. PyTorch, `deblur_kernels`, and `mpi4py` are **optional** on the API hub.
+- **Remote Compute Worker (`src/worker/client.py`):** Polls `GET /api/jobs/worker/poll`, sends periodic hardware/capability heartbeats (`POST /api/jobs/worker/heartbeat` every ~8s), downloads input/reference images, runs `sequential`/`openmp` in-process or launches `mpirun`/`mpiexec -n <P> python -m src.worker.mpi_runner` for `mpi`/`hybrid` modes, and uploads the restored PNG + JSON telemetry (`POST /api/jobs/worker/{job_id}/complete`).
+- **React + Vite + Tailwind Frontend (`frontend/`):** Provides 4 views—Live Telemetry Dashboard (`DashboardPage.tsx`), Interactive Deblur Studio (`DeblurPage.tsx`), HPC Analytics (`AnalyticsPage.tsx`), and Job History (`HistoryPage.tsx`)—including dual EC2 API Host / Connected Compute Worker cards and explicit offline-worker alert banners.
 
-    Rank1 --> OpenMP_Layer
-    OpenMP_Layer --> NAFNet["NAFNet Model Inference (Single Thread)"]
-    NAFNet --> Metric["OpenMP PSNR & SSIM Evaluation"]
-    Metric --> Agg["MPI Metric Reduction & Aggregation"]
-    Agg --> Results["Execution Times & Scalability Plots"]
+See [docs/architecture.md](docs/architecture.md) for detailed sequence diagrams, strip-partitioning internals, and failure recovery behavior.
+
+---
+
+## 3. Execution Modes
+
+| Mode | MPI Processes ($P$) | OpenMP Threads ($T$) | Batch Pipeline (`src/main.py`) | Cloud Worker Single-Image (`src/worker/`) |
+| :--- | :---: | :---: | :--- | :--- |
+| **`sequential`** | 1 | 1 | Single process, 1 thread | In-process `DeblurInferenceEngine(threads=1)` |
+| **`openmp`** | 1 | $T \ge 1$ | Single process, $T$ OpenMP threads | In-process `DeblurInferenceEngine(threads=T)` |
+| **`mpi`** | $P \ge 1$ | 1 | Image-level static/dynamic distribution | `mpiexec`/`mpirun -n P` over 64 px halo horizontal strips |
+| **`hybrid`** | $P \ge 1$ | $T \ge 1$ | Image-level MPI + $T$ OpenMP threads/rank | `mpiexec`/`mpirun -n P` halo strips + $T$ OpenMP threads/rank |
+
+---
+
+## 4. Installation & Environment Setup
+
+### 4.1 Prerequisites
+- **Windows (Verified Local HPC Node):** Windows 11 x86-64, Python 3.12 via `uv`, Visual Studio 2022 (MSVC `/openmp`), CMake 3.20+, [Microsoft MPI v10.1](https://github.com/microsoft/Microsoft-MPI) (`msmpisetup.exe` + `msmpisdk.msi`), Node.js 20+/22+ (for frontend).
+- **Linux / Ubuntu (Compute Worker or Lightweight EC2 Hub):** Ubuntu 22.04/24.04, Python 3.12, `build-essential`, `cmake`, `libopenmpi-dev`, `openmpi-bin`, `libgomp1`, `nginx` (for EC2 hub).
+
+### 4.2 Windows Setup (Full HPC + Worker + API)
+```powershell
+# 1. Install Python & dev dependencies into .venv
+uv sync --extra dev
+
+# 2. (Optional) Rebuild C++ OpenMP extension if not using existing .pyd
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
+
+# 3. Verify Python, PyTorch, CMake, MS-MPI, and model weights
+uv run python scripts/check_environment.py
+```
+
+### 4.3 Linux Setup
+- **Compute Worker (with PyTorch CPU + OpenMP + OpenMPI):**
+  ```bash
+  sudo apt update && sudo apt install -y build-essential cmake libopenmpi-dev openmpi-bin libgomp1 libgl1 libglib2.0-0 python3-venv python3-dev
+  python3 -m venv .venv
+  source .venv/bin/activate
+  pip install --upgrade pip setuptools wheel
+  pip install -r requirements-linux.txt
+  bash scripts/build_linux.sh
+  python3 scripts/check_environment.py
+  ```
+- **Lightweight EC2 API Hub (no PyTorch, MPI, or weights required at runtime):**
+  `scripts/deploy_ec2.sh` and `scripts/cloud-hpc-deblur.service` show the bare-metal EC2 setup (`uvicorn src.api.app:app --host 127.0.0.1 --port 8000 --workers 1` behind `scripts/nginx-baremetal.conf`). When running in hub-only mode, set `HPC_WORKER_MODE=1` so `GET /api/system` reports `execution_source: "api_hub_only"` until a remote worker heartbeat connects.
+
+### 4.4 Frontend Setup
+```powershell
+cd frontend
+npm ci
+npm run lint
+npm run build   # uses frontend/.env.production (VITE_API_BASE_URL= for relative /api paths)
 ```
 
 ---
 
-## 4. Four Required Execution Modes
+## 5. Running the System
 
-| Mode | MPI Processes ($P$) | OpenMP Threads ($T$) | Hardware Level | Description |
-| :--- | :---: | :---: | :--- | :--- |
-| **Mode A: Sequential** | 1 | 1 | Single Core | Baseline; no parallelization |
-| **Mode B: MPI-Only** | $P > 1$ | 1 | Multi-Process | Distributed image partitioning |
-| **Mode C: OpenMP-Only** | 1 | $T > 1$ | Multi-Thread | Shared-memory CPU kernel acceleration |
-| **Mode D: Hybrid** | $P > 1$ | $T > 1$ | Multi-Process + Multi-Thread | Combined distributed- and shared-memory |
+### 5.1 Batch CLI Execution (`src/main.py`)
+If `data/GoPro` is not present locally, `src.main` falls back to deterministic `1280×720` synthetic blur/sharp pairs.
 
-All modes execute the identical image restoration and metric calculation pipeline, ensuring strict output equivalence.
+**Windows (PowerShell / MS-MPI):**
+```powershell
+# Mode A: Sequential (1P x 1T)
+uv run python -m src.main --mode sequential --threads 1 --limit 4
 
----
+# Mode B: MPI-Only (4P x 1T, static or dynamic)
+& "C:\Program Files\Microsoft MPI\Bin\mpiexec.exe" -n 4 .\.venv\Scripts\python.exe -m src.main --mode mpi --threads 1 --limit 4 --scheduler static
 
----
+# Mode C: OpenMP-Only (1P x 4T)
+uv run python -m src.main --mode openmp --threads 4 --limit 4
 
-## 5. Empirical Benchmark Results & HPC Scaling Analysis
+# Mode D: Hybrid MPI-OpenMP (4P x 2T)
+& "C:\Program Files\Microsoft MPI\Bin\mpiexec.exe" -n 4 .\.venv\Scripts\python.exe -m src.main --mode hybrid --threads 2 --limit 4
+```
+*(Convenience PowerShell scripts are also available in [scripts/run_sequential.ps1](scripts/run_sequential.ps1), [scripts/run_openmp.ps1](scripts/run_openmp.ps1), [scripts/run_mpi.ps1](scripts/run_mpi.ps1), and [scripts/run_hybrid.ps1](scripts/run_hybrid.ps1).)*
 
-All configurations were evaluated in a controlled environment on Windows 11 (AMD Ryzen processor, 24 GB RAM, NVIDIA RTX 3050 Laptop GPU, MSVC v19.44 OpenMP, and MS-MPI v10.1). Each configuration processed $N=4$ images (1280×720 resolution) with deterministic domain decomposition.
+**Linux (OpenMPI):**
+```bash
+mpirun -n 4 .venv/bin/python -m src.main --mode hybrid --threads 2 --limit 4
+```
+*(Batch `mpi`, `openmp`, `sequential`, and `hybrid` execution up to 2P×2T was validated on Linux in `results/linux_validation/benchmark_results.csv`; `mpi 4P`, `hybrid 2×4`, and `hybrid 4×2` remain unexecuted on Linux.)*
 
-### 5.1 Comprehensive Performance Comparison
+### 5.2 Starting the Cloud API Hub & Remote Compute Worker
+**Terminal 1 — Start the FastAPI Hub:**
+```powershell
+$env:HPC_WORKER_MODE = "1"
+uv run uvicorn src.api.app:app --host 127.0.0.1 --port 8000 --workers 1
+```
 
-| Configuration | Device | Workers ($P \times T$) | Subprocess Wall Time (s) | Rank Process Time (s) | Throughput (img/s) | Speedup (Wall Time) | Speedup (Core Compute) | Parallel Efficiency | Status |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`sequential_P1_T1_N4`** | CPU | $1 \times 1$ | 93.35 | 86.24 | 0.046 | 1.000× (Base) | 1.000× (Base) | 100.0% | Verified |
-| **`openmp_P1_T2_N4`** | CPU | $1 \times 2$ | 87.89 | 81.18 | 0.049 | 1.062× | 1.062× | 53.1% | Verified |
-| **`openmp_P1_T4_N4`** | CPU | $1 \times 4$ | 96.85 | 89.99 | 0.044 | 0.964× | 0.958× | 24.1% | Verified |
-| **`mpi_P2_T1_N4`** | CPU | $2 \times 1$ | 64.12 | 55.63 | 0.072 | 1.456× | 1.550× | 72.8% | Verified |
-| **`mpi_P4_T1_N4`** | CPU | $4 \times 1$ | 44.75 | 35.69 | 0.112 | 2.086× | 2.416× | 52.1% | Verified |
-| **`hybrid_P2_T2_N4`** | CPU | $2 \times 2$ | 62.54 | 53.26 | 0.075 | 1.493× | 1.619× | 37.3% | Verified |
-| **`hybrid_P2_T4_N4`** | CPU | $2 \times 4$ | 63.37 | 54.98 | 0.073 | 1.473× | 1.569× | 18.4% | Verified |
-| **`hybrid_P4_T2_N4`** | CPU | $4 \times 2$ | 43.36 | 34.40 | 0.116 | **2.153×** | **2.507×** | 26.9% | Verified |
-| **`gpu_cuda_P1_T1_N4`** | CUDA | $1 \times 1$ | 13.71 | 3.49 | **1.146** | **6.809×** | **24.707×** | N/A (Accelerator) | Verified |
+**Terminal 2 — Start the Remote Compute Worker Daemon:**
+```powershell
+uv run python -m src.worker.client --api-url http://127.0.0.1:8000 --poll-interval 2.0 --device cpu
+```
+*(For the live EC2 hub, point `--api-url` to `http://13.238.195.73`. Note: Phase 1–5 MPI/Hybrid updates have not been deployed to EC2 yet—see Section 8.)*
 
-*Note: "Subprocess Wall Time" measures full end-to-end OS subprocess execution (including Python startup, module loading, and MPI/CUDA initialization). "Rank Process Time" measures pure post-initialization processing from dataset dispatch to gather completion.*
+**Terminal 3 (Optional local dev UI) — Start Vite Dev Server:**
+```powershell
+npm --prefix frontend run dev
+```
 
----
+### 5.3 Submitting and Monitoring Jobs
+You can submit jobs via the **Deblur Image** page in the web UI or directly over HTTP:
+```bash
+# Submit a Hybrid 2P x 2T job with sharp reference
+curl -X POST http://127.0.0.1:8000/api/jobs \
+  -F "image=@data/browser_tests/test_blur.png" \
+  -F "reference_image=@data/browser_tests/test_sharp.png" \
+  -F "mode=hybrid" -F "processes=2" -F "threads=2" \
+  -F "device=cpu" -F "scheduler=static"
 
-### 5.2 HPC Architectural Findings & Critical Analysis
+# Poll status, fetch result JSON, or download restored PNG
+curl http://127.0.0.1:8000/api/jobs/<job_id>
+curl http://127.0.0.1:8000/api/jobs/<job_id>/result
+curl -o restored.png http://127.0.0.1:8000/api/jobs/<job_id>/download
 
-#### 1. Why OpenMP Alone Exhibits Diminishing Returns on CPU (Amdahl's Law)
-In our execution profile:
-- C++ OpenMP kernels (normalization, transposition, padding, PSNR/SSIM evaluation) take $\approx 60\text{ ms}$ combined.
-- Neural network forward inference takes $\approx 20,500\text{ ms}$ on single-thread CPU.
-- Consequently, the parallelizable OpenMP fraction is $p = \frac{60}{20,560} \approx 0.0029$ (**0.29%** of the execution budget).
-- By **Amdahl's Law**, even infinite speedup on the C++ kernels would limit overall pipeline acceleration to:
-  $$S_{\text{max}} = \frac{1}{(1 - 0.0029)} \approx 1.0029\times$$
-- Thread barrier synchronization and thread dispatch overhead across 4 threads at such low work granularity explain why $T=4$ ($96.85\text{ s}$) does not outpace sequential ($93.35\text{ s}$).
+# Inspect API Hub + Worker telemetry and service health
+curl http://127.0.0.1:8000/api/system
+curl http://127.0.0.1:8000/api/health
+```
 
-#### 2. Why MPI Domain Decomposition Scales Effectively
-- Image deblurring across batch collections is an **embarrassingly parallel** domain decomposition problem at the image level.
-- By launching independent MPI ranks, each rank processes a disjoint slice of the dataset without lock contention or thread synchronization:
-  - 2 Ranks: **1.46×** wall speedup (**1.55×** compute speedup, 72.8% efficiency).
-  - 4 Ranks: **2.09×** wall speedup (**2.42×** compute speedup, 52.1% efficiency).
-- The non-linear efficiency drop from 100% to 52.1% is attributed to CPU thermal/memory bandwidth saturation when 4 heavy PyTorch single-thread processes compete for shared L3 cache and memory buses.
-
-#### 3. Hybrid MPI + OpenMP Execution
-- Hybrid mode combined $P=4$ distributed ranks with $T=2$ OpenMP threads per rank ($P4T2$).
-- Achieved the fastest CPU execution time of **43.36 s** (compute time **34.40 s**), delivering **2.15×** wall speedup and **2.51×** compute speedup.
-
-#### 4. Heterogeneous GPU Acceleration (RTX 3050 Laptop GPU)
-- Full 1280×720 image inference required **1,030 MB peak allocated VRAM** and **1,588 MB reserved VRAM**, operating well within the 4,096 MB physical envelope without memory paging.
-- GPU inference achieved steady-state execution of **576 ms per image** (compared to ~20,500 ms on CPU), delivering a **24.7× core compute speedup** and raising throughput to **1.146 images/second**.
-- In the GPU pipeline, CPU preprocessing/postprocessing now represents $\approx 10.5\%$ of total time, making host-device overlap and OpenMP vectorization noticeably more impactful.
-
----
-
-## 6. Image Restoration Quality & Metric Verification
-
-### 6.1 Understanding the 14.12 dB Synthetic Metric Baseline
-When running without local GoPro downloads, the pipeline falls back to reproducible synthetic pairs. The measured PSNR of **14.12 dB** and SSIM of **0.138** on synthetic data is mathematically expected:
-- The synthetic generator synthesizes uniform white noise $X \sim U(40, 220)$ ($\sigma^2 = 2,700$) and applies a 15-pixel box blur.
-- The expected Mean Squared Error (MSE) between independent uniform noise and its 15-pixel moving average is:
-  $$\mathbb{E}[(X - \bar{X}_{15})^2] = 2,700 \times \left(1 - \frac{1}{15}\right) = 2,520$$
-- Theoretical PSNR:
-  $$\text{PSNR} = 10 \cdot \log_{10}\left(\frac{255^2}{2,520}\right) = 10 \cdot \log_{10}(25.803) \approx \mathbf{14.116\text{ dB}}$$
-The measured value of 14.12 dB precisely matches the mathematical formula.
-
-### 6.2 Validation on Natural Photography
-When evaluated on natural photographic imagery (1280×720 resolution), NAFNet deblurring restored the degraded input from **27.79 dB to 36.31 dB (+8.52 dB quality gain)** and achieved **0.9986 SSIM**, demonstrating full algorithmic fidelity.
+### 5.4 Running the Reproducible Benchmark Matrix
+```powershell
+# Reproducible CPU matrix (1 warmup + 3 timed runs across 8 configs, isolated output dir)
+uv run python -m src.benchmarking.benchmark --image-limits 4 --no-gpu --warmup-runs 1 --timed-runs 3 --output-dir results/reproducible_n4
+```
 
 ---
 
-## 7. Performance Metrics & Mathematical Formulas
+## 6. Automated Testing & Verification Commands
 
-1. **Speedup:**
-   $$S(p) = \frac{T_{\text{sequential}}}{T_{\text{parallel}}(p)}$$
-   Where $T_{\text{parallel}}(p) = \max_{r \in \text{Ranks}} (T_{\text{rank } r})$.
-
-2. **Parallel Efficiency:**
-   $$E(p) = \frac{S(p)}{p} \times 100\% \quad (p = P \times T)$$
-
-3. **Throughput:**
-   $$\text{Throughput} = \frac{N_{\text{images}}}{T_{\text{wall-clock}}} \quad (\text{images / second})$$
-
-4. **Image Quality Metrics:**
-   - **PSNR (Peak Signal-to-Noise Ratio):** $\text{PSNR} = 10 \cdot \log_{10}\left(\frac{\text{MAX}^2}{\text{MSE}}\right)$
-   - **SSIM (Structural Similarity Index):** Calculated across sliding windows over luminance, contrast, and structural channels.
+| Check | Command | Observed Result |
+| :--- | :--- | :--- |
+| **Complete Pytest Suite** | `uv run python -m pytest -v` | **88 passed, 3 skipped, 0 failed** (91 collected; 3 `test_dataset.py` GoPro tests skip when `data/GoPro` is absent) |
+| **API & Worker Protocol Suite** | `uv run python -m pytest tests/test_api.py -v` | **28 passed, 0 failed** |
+| **Real Multi-Process MS-MPI Suite** | `uv run python -m pytest tests/test_mpi_subprocess.py -v` | **5 passed, 0 failed** (spawns `mpiexec` for `mpi` 2P static, 3P dynamic, `hybrid` 2P×2T, Rank-0 error broadcast, and batch `src.main`) |
+| **Live Hub + Worker E2E Suite** | `uv run python -m pytest tests/test_worker_e2e.py -v` | **6 passed, 0 failed** (live `uvicorn` + `HPCWorker` for heartbeat, `sequential`, `openmp`, `mpi` 2P/3P, `hybrid` 2P×2T) |
+| **Frontend Lint & Typecheck** | `npm --prefix frontend run lint` and `tsc` | **0 warnings, 0 errors** across 20 files; `tsc` exited 0 |
+| **Frontend Production Build** | `npm --prefix frontend run build` | Exited 0 (`frontend/dist/`, relative `/api` URLs via `frontend/.env.production`) |
+| **Headless Browser E2E** | `node scripts/e2e_browser_test.mjs` | Passed against local hub + worker (offline notice, dual telemetry cards, OpenMP, MPI 2P, Hybrid 2P×2T, Analytics, History) |
 
 ---
 
-## 8. Directory Structure
+## 7. Benchmark Results & Limitations Summary
+
+The verified reproducible CPU benchmark dataset (`results/reproducible_n4/`, recorded 2026-12-01 on Windows 11 CPU-only, 4 synthetic 1280×720 pairs, **1 warmup + 3 timed runs** per configuration) shows:
+
+| Configuration | Workers ($P \times T$) | Median Wall (s) | Mean Wall (s) | Stdev (s) | Throughput (img/s) | Speedup vs. Seq | Efficiency |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `sequential_P1_T1_N4` | $1 \times 1$ | 86.39 | 86.20 | 0.79 | 0.0463 | 1.000× | 100.0% |
+| `openmp_P1_T2_N4` | $1 \times 2$ | 85.74 | 86.29 | 1.10 | 0.0467 | 1.008× | 50.4% |
+| `openmp_P1_T4_N4` | $1 \times 4$ | 86.65 | 87.06 | 0.90 | 0.0462 | 0.997× | 24.9% |
+| `mpi_P2_T1_N4` | $2 \times 1$ | 56.04 | 56.78 | 1.49 | 0.0714 | 1.542× | 77.1% |
+| `mpi_P4_T1_N4` | $4 \times 1$ | 39.57 | 39.97 | 0.72 | 0.1011 | 2.183× | 54.6% |
+| `hybrid_P2_T2_N4` | $2 \times 2$ | 55.62 | 55.74 | 0.30 | 0.0719 | 1.553× | 38.8% |
+| `hybrid_P2_T4_N4` | $2 \times 4$ | 55.83 | 55.99 | 0.67 | 0.0716 | 1.547× | 19.3% |
+| `hybrid_P4_T2_N4` | $4 \times 2$ | **39.52** | **39.60** | 0.42 | **0.1012** | **2.186×** | 27.3% |
+
+**Key limitations and observations (see [docs/benchmarking.md](docs/benchmarking.md) for full analysis):**
+- **OpenMP-only speedup is bounded by Amdahl's Law:** C++ OpenMP kernels (`deblur_kernels`) accelerate from ~83.6 ms/img (1T) to ~33.6 ms/img (4T), but PyTorch CPU NAFNet inference (~19.4 s/img) dominates >99.5% of runtime.
+- **CPU memory-bandwidth saturation:** Scaling from 1 to 4 MPI ranks raises per-image rank inference latency from ~19.4 s to ~29.5 s, yielding 2.18× end-to-end speedup (54.6% efficiency) instead of 4.0×.
+- **Single-image MPI startup overhead:** In single-image cloud jobs (`src/worker/mpi_runner.py`), spawning $P$ ranks loads PyTorch + NAFNet in each process (~10s startup), making single-image wall time slower than in-process sequential even when post-barrier compute is faster.
+- **Strip-parallel numerical delta:** Horizontal strip decomposition with a 64 px halo produces slight boundary differences vs. full-frame inference (MAE 0.313–0.407 px at 512×512) due to NAFNet's global `LayerNorm2d` / `AdaptiveAvgPool2d` channel attention statistics.
+- **Separate historical vs. missing runs:** Earlier exploratory single-run results (`results/`, `warmup_runs=0, timed_runs=1`) included a Windows RTX 3050 GPU run (13.71 s wall, 3.49 s core compute). The Phase 4 reproducible dataset (`results/reproducible_n4/`) is **CPU-only on Windows**; Linux validation (`results/linux_validation/benchmark_results.csv`) only covers partial configurations up to `hybrid` 2P×2T.
+
+---
+
+## 8. AWS Deployment Architecture & Current Validation Status
+
+- **Live EC2 Control Hub (`13.238.195.73`):** Bare-metal Ubuntu host running Nginx (`scripts/nginx-baremetal.conf`) reverse-proxying `/api/`, `/outputs/`, and `/results/` to `systemd` service `cloud-hpc-deblur.service` (`uvicorn src.api.app:app --workers 1`) while serving the React SPA from `/var/www/cloud-hpc-deblur`.
+- **Verified AWS OpenMP Workflow (November 25):** Live `/api/jobs` records confirmed cloud job submission, remote worker image/reference download, C++ OpenMP preprocessing + NAFNet inference (1 and 2 threads), PSNR/SSIM evaluation, and restored image upload to EC2.
+- **Current Phase 1–5 Status (Local Only — Not Yet Deployed to AWS):**
+  - Worker heartbeats (`/api/jobs/worker/heartbeat`), separated `api_hub` / `worker` telemetry (`/api/system`), offline-worker alerts, and multi-rank `mpi` / `hybrid` remote dispatch (`src/worker/mpi_runner.py`) have been validated **locally** via `tests/test_worker_e2e.py`, `tests/test_mpi_subprocess.py`, and headless Edge browser E2E.
+  - **EC2 has NOT been updated** with the Phase 1–5 backend, frontend bundle, or worker changes yet. Do not treat the November 25 EC2 logs as evidence of live AWS MPI/Hybrid execution.
+
+---
+
+## 9. Repository Structure
 
 ```
 Cloud-HPC-Image-Deblurring/
 ├── README.md
 ├── PROJECT_SPEC.md
-├── pyproject.toml
-├── CMakeLists.txt
-├── .python-version
-├── .gitignore
-│
-├── configs/
-│   ├── default.yaml
-│   ├── benchmark.yaml
-│   └── model.yaml
-│
-├── cpp/
-│   ├── include/
-│   │   ├── image_kernels.hpp
-│   │   └── metrics.hpp
-│   ├── src/
-│   │   ├── image_kernels.cpp
-│   │   └── metrics.cpp
-│   └── bindings/
-│       └── bindings.cpp
-│
+├── pyproject.toml / uv.lock
+├── requirements.txt / requirements-linux.txt
+├── CMakeLists.txt / deblur_kernels.cp312-win_amd64.pyd
+├── configs/                  # default.yaml, benchmark.yaml, model.yaml
+├── cpp/                      # C++17 OpenMP image/metric kernels & pybind11 bindings
 ├── src/
-│   ├── main.py
-│   ├── mpi/
-│   │   ├── distributor.py
-│   │   ├── scheduler.py
-│   │   └── aggregator.py
-│   ├── inference/
-│   │   ├── nafnet_model.py
-│   │   ├── model_loader.py
-│   │   └── inference_engine.py
-│   ├── data/
-│   │   ├── dataset.py
-│   │   └── validation.py
-│   ├── benchmarking/
-│   │   ├── timer.py
-│   │   ├── benchmark.py
-│   │   └── report.py
-│   └── utils/
-│       ├── config.py
-│       └── logging.py
-│
-├── scripts/
-│   ├── check_environment.py
-│   ├── validate_dataset.py
-│   ├── download_model.py
-│   ├── test_quality_diagnostic.py
-│   ├── run_sequential.ps1
-│   ├── run_mpi.ps1
-│   ├── run_openmp.ps1
-│   ├── run_hybrid.ps1
-│   └── run_benchmarks.ps1
-│
-├── weights/
-│   ├── NAFNet-GoPro-width32.pth
-│   └── NAFNet-GoPro-width64.pth
-│
-├── data/
-├── outputs/
+│   ├── main.py               # Batch CLI orchestrator (sequential, openmp, mpi, hybrid)
+│   ├── api/                  # Lightweight FastAPI Hub (app, schemas, job_manager, system_info, routes/)
+│   ├── worker/               # Remote compute daemon (client.py) & MPI strip runner (mpi_runner.py)
+│   ├── mpi/                  # WorkloadDistributor, DynamicScheduler, ResultAggregator
+│   ├── inference/            # NAFNet model, checkpoint loader, DeblurInferenceEngine
+│   ├── data/                 # GoProDataset + deterministic synthetic pair fallback
+│   ├── benchmarking/         # Subprocess benchmark matrix, timers, plots, CSV report
+│   └── utils/                # Config & rank-aware logging
+├── frontend/                 # React + TypeScript + Vite + Tailwind web dashboard
+├── scripts/                  # Check/build/run/EC2 systemd & Nginx scripts, e2e_browser_test.mjs
+├── tests/                    # Pytest unit, API, MS-MPI subprocess, and live worker E2E tests
 ├── results/
-│   ├── archive_preliminary/
-│   ├── plots/
-│   ├── execution_times.csv
-│   ├── scalability_results.csv
-│   ├── benchmark_results.csv
-│   ├── per_image_metrics.csv
-│   ├── experiment_metadata.json
-│   └── README.md
+│   ├── reproducible_n4/      # Phase 4 verified CPU benchmark CSVs & metadata (1 warmup, 3 timed)
+│   ├── linux_validation/     # Partial Linux validation CSVs (up to hybrid 2x2)
+│   ├── plots/                # Matplotlib plots from initial Nov 22 9-config run
+│   └── archive_preliminary/  # Archived preliminary results
+├── outputs/
+│   └── browser_evidence/     # Nov 22 UI browser verification screenshots
 └── docs/
-    ├── architecture.md
-    ├── installation.md
-    ├── benchmarking.md
-    └── troubleshooting.md
+    ├── architecture.md       # Detailed HPC & Cloud Hub/Worker architecture
+    ├── benchmarking.md       # Verified Phase 4 benchmark methodology & analysis
+    ├── installation.md       # Windows setup guide
+    └── troubleshooting.md    # Common MS-MPI & OpenMP issues
 ```
 
 ---
 
-## 9. Setup & Execution Instructions
-
-### 9.1 Environment Check & Automated Test Suite
-Verify all toolchains and hardware:
-```powershell
-python scripts/check_environment.py
-```
-
-Run the complete automated unit test suite (48 tests covering data loading, domain decomposition, OpenMP numerical equivalence, C++ metrics, and model inference):
-```powershell
-python -m pytest tests/ -v
-```
-
-### 9.2 Running the Full Benchmark Orchestrator
-Execute the complete matrix benchmark (evaluating Sequential, OpenMP, MPI, Hybrid, and GPU modes):
-```powershell
-python -m src.benchmarking.benchmark --image-limits 4 --warmup-runs 0 --timed-runs 1
-```
-
-### 9.3 Running Individual Execution Modes
-
-- **Mode A (Sequential Baseline):**
-  ```powershell
-  python -m src.main --mode sequential --threads 1 --limit 4
-  ```
-
-- **Mode B (MPI-Only, 4 Processes):**
-  ```powershell
-  & "C:\Program Files\Microsoft MPI\Bin\mpiexec.exe" -n 4 python -m src.main --mode mpi --threads 1 --limit 4
-  ```
-
-- **Mode C (OpenMP-Only, 4 Threads):**
-  ```powershell
-  python -m src.main --mode openmp --threads 4 --limit 4
-  ```
-
-- **Mode D (Hybrid MPI-OpenMP, 4 Processes × 2 Threads):**
-  ```powershell
-  & "C:\Program Files\Microsoft MPI\Bin\mpiexec.exe" -n 4 python -m src.main --mode hybrid --threads 2 --limit 4
-  ```
-
-- **GPU Acceleration (CUDA on RTX 3050):**
-  ```powershell
-  python -m src.main --mode sequential --device cuda --limit 4
-  ```
-
----
-
-## 10. AWS Cloud Portability
-
-Although developed and validated locally on Windows 11, the core architecture is designed for seamless migration to Linux HPC clusters on AWS (e.g., AWS ParallelCluster, Amazon EC2 `c6i.4xlarge` / `g4dn.xlarge` instances) by adhering to standard C++17, standard OpenMP pragmas, POSIX-compliant MPI primitives, and platform-agnostic Python/CMake structures.
-
----
-
-## 11. References & Citations
+## 10. References
 
 1. **NAFNet:** Liangyu Chen, Xiaojie Chu, Xiangyu Zhang, Jian Sun. *Simple Baselines for Image Restoration*, ECCV 2022.
 2. **GoPro Dataset:** Seungjun Nah, Tae Hyun Kim, Kyoung Mu Lee. *Deep Multi-scale Convolutional Neural Network for Dynamic Scene Deblurring*, CVPR 2017.

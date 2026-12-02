@@ -1,5 +1,6 @@
 """Automated unit and integration test suite for the FastAPI HPC Deblurring API."""
 
+import os
 import io
 import time
 import json
@@ -7,16 +8,62 @@ import cv2
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from starlette.staticfiles import StaticFiles
 
-from src.api.app import app
 from src.data.dataset import GoProDataset
 
 
 @pytest.fixture(scope="module")
-def client():
-    """Provides a TestClient instance with initialized lifespan."""
+def client(tmp_path_factory):
+    """Provides a TestClient instance using an isolated temporary job-storage directory."""
+    tmp_outputs = tmp_path_factory.mktemp("hpc_outputs")
+    prev_output_dir = os.environ.get("HPC_OUTPUT_DIR")
+    os.environ["HPC_OUTPUT_DIR"] = str(tmp_outputs)
+
+    from src.api.app import app
+
+    # Ensure /outputs static route also points to the isolated temp directory
+    for route in app.routes:
+        if getattr(route, "name", None) == "outputs":
+            route.app = StaticFiles(directory=str(tmp_outputs))
+
     with TestClient(app) as test_client:
         yield test_client
+
+    if prev_output_dir is None:
+        os.environ.pop("HPC_OUTPUT_DIR", None)
+    else:
+        os.environ["HPC_OUTPUT_DIR"] = prev_output_dir
+
+
+@pytest.fixture(autouse=True)
+def reset_job_manager_state(client):
+    """Global autouse fixture: resets job manager active lock, worker telemetry, and drains
+    stale jobs before and after every test so tests remain isolated and never touch outputs/jobs/.
+    """
+    from src.api.dependencies import get_job_manager
+
+    manager = get_job_manager()
+
+    def _reset():
+        manager._active_job_id = None
+        manager._worker_telemetry = None
+        manager._worker_last_seen = None
+        manager._worker_last_seen_iso = None
+        try:
+            manager._cross_process_lock.release(force=True)
+        except Exception:
+            pass
+        for job in list(manager._jobs.values()):
+            if job.get("status") in ("queued", "running"):
+                job["status"] = "failed"
+                job["stage"] = "failed"
+                job["error"] = "Drained by test reset fixture"
+                manager._persist_job(job)
+
+    _reset()
+    yield
+    _reset()
 
 
 @pytest.fixture
@@ -196,8 +243,10 @@ class TestAPIConcurrencyGuard:
     """Verifies that the HPC job execution lock enforces strictly 1 active job."""
 
     def test_concurrency_lock_rejects_second_job(self, client, synthetic_images):
+        from src.api.dependencies import get_job_manager
+
         blur_bytes, _ = synthetic_images
-        manager = app.state.job_manager
+        manager = get_job_manager()
 
         # Artificially simulate an active job in the manager
         original_active = manager._active_job_id
@@ -509,4 +558,42 @@ class TestWorkerDispatchProtocol:
         reloaded_job = new_manager.get_job(job_id)
         assert reloaded_job is not None
         assert reloaded_job["status"] == "queued"
+
+    def test_worker_heartbeat_updates_system_telemetry(self, client):
+        """Worker heartbeat populates live HPC capabilities and explanatory notes in /api/system."""
+        hb_payload = {
+            "hostname": "wsl2-ryzen-node",
+            "openmp_supported": True,
+            "max_openmp_threads": 16,
+            "mpi_supported": False,
+            "mpi_vendor": "Unavailable",
+            "cpp_extension_loaded": True,
+            "model_checkpoint_available": True,
+            "cuda_available": False,
+            "gpu_name": None,
+        }
+        hb_resp = client.post("/api/jobs/worker/heartbeat", json=hb_payload)
+        assert hb_resp.status_code == 200
+        assert hb_resp.json()["status"] == "ok"
+
+        sys_resp = client.get("/api/system")
+        assert sys_resp.status_code == 200
+        hpc = sys_resp.json()["hpc"]
+        assert hpc["worker_online"] is True
+        assert hpc["worker_hostname"] == "wsl2-ryzen-node"
+        assert hpc["openmp_supported"] is True
+        assert hpc["max_openmp_threads"] == 16
+        assert hpc["cpp_extension_loaded"] is True
+        assert hpc["model_checkpoint_available"] is True
+        assert "worker" in hpc["mpi_note"].lower()
+
+    def test_worker_heartbeat_reset_between_tests(self, client):
+        """Worker telemetry and heartbeat state are cleared between tests."""
+        sys_resp = client.get("/api/system")
+        assert sys_resp.status_code == 200
+        data = sys_resp.json()
+        assert data["worker"]["online"] is False
+        assert data["worker"]["last_heartbeat_at"] is None
+        assert data["hpc"]["worker_online"] is False
+        assert data["hpc"]["worker_hostname"] is None
 

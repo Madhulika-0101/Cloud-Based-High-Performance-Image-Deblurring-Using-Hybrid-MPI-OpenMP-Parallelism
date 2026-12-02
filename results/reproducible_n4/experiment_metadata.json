@@ -1,0 +1,20 @@
+{
+  "timestamp": "2026-12-01T14:03:34",
+  "image_limits": [
+    4
+  ],
+  "modes": [
+    "sequential",
+    "openmp",
+    "mpi",
+    "hybrid"
+  ],
+  "include_gpu": false,
+  "total_configs": 8,
+  "successful": 8,
+  "failed": 0,
+  "warmup_runs": 1,
+  "timed_runs": 3,
+  "checkpoint": "C:\\Users\\madhu\\Downloads\\Cloud-HPC-Image-Deblurring\\weights\\NAFNet-GoPro-width32.pth",
+  "dataset": "C:\\Users\\madhu\\Downloads\\Cloud-HPC-Image-Deblurring\\data\\GoPro"
+}
